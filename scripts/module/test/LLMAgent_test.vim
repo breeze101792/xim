@@ -709,45 +709,11 @@ function! s:Test_ToolPatch_preserves_literal_escape_in_source_line() abort
     call delete(l:f)
 endfunction
 
-function! s:Test_FixHunkHeader_repairs_near_misses() abort
-    " LLMAgent_FixHunkHeader repairs hunk-header near-misses that make
-    " patch(1) die with "Only garbage was found in the patch input":
-    " missing -/+ signs, doubled spaces, unicode minus, NBSP, git combined
-    " "@@@" headers (2-range case only), missing closer, noise chars
-    " between the @s, and the "single + or - prefix" pattern. Real
-    " content lines (no @@ header pattern) pass through unchanged.
-    let l:cases = [
-        \ ['@@ -51 +51 @@', '@@ -51 +51 @@'],
-        \ ['@@ -51,1 +51,1 @@', '@@ -51,1 +51,1 @@'],
-        \ ['@@ -51 +51 @@ fHelp()', '@@ -51 +51 @@ fHelp()'],
-        \ ['@@ 51 51 @@', '@@ -51 +51 @@'],
-        \ ['@@  -51  +51  @@', '@@ -51 +51 @@'],
-        \ ["@@\t-51\t+51\t@@", '@@ -51 +51 @@'],
-        \ ["@@\u00a0-51\u00a0+51\u00a0@@", '@@ -51 +51 @@'],
-        \ ["@@ \u221251 +51 @@", '@@ -51 +51 @@'],
-        \ ['@@ -51, 1 +51, 1 @@', '@@ -51,1 +51,1 @@'],
-        \ ['@@@ -51 +51 @@@', '@@ -51 +51 @@'],
-        \ ['@@ -51 +51', '@@ -51 +51 @@'],
-        \ ['no hunk here', 'no hunk here'],
-        \ ['-    printf "x\n"', '-    printf "x\n"'],
-        \ ['+    foo bar baz', '+    foo bar baz'],
-        \ ['-    foo bar baz', '-    foo bar baz'],
-        \ [' @@ some context', ' @@ some context'],
-        \ ]
-    for l:c in l:cases
-        let l:got = LLMAgent_FixHunkHeader(l:c[0])
-        call s:AssertEq(l:got, l:c[1], 'FixHunkHeader(' . l:c[0] . ')')
-    endfor
-endfunction
-
 function! s:Test_ToolPatch_sanitizes_garbage_hunk_headers() abort
     " The bug the user hit: the model emitted a hunk header near-miss
-    " (e.g. "@@ 51 51 @@" with no -/+ range signs). The old validator's
-    " ^@@ check passed it, patch(1) could not find a single hunk and
-    " aborted with "Only garbage was found in the patch input" — an error
-    " naming nothing fixable, so the agent could only fall back to
-    " write_file. The sanitizer must repair these headers so patch(1)
-    " applies the diff. End-to-end through LLMAgent_ToolPatch.
+    " (e.g. "@@ 51 51 @@" with no -/+ range signs). The native applier
+    " treats the header's numbers as a hint and locates the hunk by its
+    " body, so the diff must apply end to end through LLMAgent_ToolPatch.
     let l:f = getcwd() . '/_llm_patch_hdr.sh'
     let l:BS = '\'
     let l:old = '-    printf "    %- 18s' . l:BS . 't%s' . l:BS . 'n" "--profiling|pf" "Profile vim startup"'
@@ -760,9 +726,9 @@ function! s:Test_ToolPatch_sanitizes_garbage_hunk_headers() abort
     endfor
     call add(l:content, '    printf "    %- 18s' . l:BS . 't%s' . l:BS . 'n" "--profiling|pf" "Profile vim startup"')
     call writefile(l:content, l:f)
-    " Header variants that all previously ended in "Only garbage was
-    " found"; each must now apply. The BOM-prefixed one is now stripped
-    " at the sanitize-call site so FixHunkHeader sees a clean @@ line.
+    " Header variants that patch(1) used to reject as "Only garbage was
+    " found"; each must now apply. The header numbers are only a hint,
+    " and a leading BOM is stripped during normalization.
     let l:headers = [
         \ '@@ 51 51 @@',
         \ '@@  -51  +51  @@',
@@ -903,52 +869,20 @@ function! s:Test_ToolPatch_reconstructs_headerless_diff() abort
     call s:ToolTestCleanup('_llm_patch_hless.sh')
 endfunction
 
-function! s:Test_RebuildHeaderlessDiff_unit() abort
-    " Unit-level: exercise LLMAgent_RebuildHeaderlessDiff directly against
-    " realistic headerless diffs and assert the reconstructed content. This
-    " is the core of the fix — guard it hard so an edit can't silently drop
-    " it or corrupt the output.
-    " Case 1: single removed+added pair mid-file.
-    let l:orig = ['#!/bin/bash', 'a', 'b', 'c', 'd']
-    let l:dl = ['@@', ' a', '-b', '+B', ' c']
-    let l:got = LLMAgent_RebuildHeaderlessDiff(l:dl, l:orig)
-    call s:AssertEq(l:got, ['#!/bin/bash', 'a', 'B', 'c', 'd'], 'rebuild: simple replace middle')
-    " Case 2: only additions (no removals) — a pure insert. The old side is
-    " 'a b'; the added NEW goes between them.
-    let l:dl2 = ['@@', ' a', '+NEW', ' b']
-    let l:got2 = LLMAgent_RebuildHeaderlessDiff(l:dl2, l:orig)
-    call s:AssertEq(l:got2, ['#!/bin/bash', 'a', 'NEW', 'b', 'c', 'd'], 'rebuild: pure insert')
-    " Case 3: only removals (deletion).
-    let l:dl3 = ['@@', ' a', '-b', '-c', ' d']
-    let l:got3 = LLMAgent_RebuildHeaderlessDiff(l:dl3, l:orig)
-    call s:AssertEq(l:got3, ['#!/bin/bash', 'a', 'd'], 'rebuild: pure delete')
-    " Case 4: full hunk header with line numbers -> NOT headerless; must not
-    " be treated as a raw reconstruct (returns '' so the normal patch path runs).
-    let l:dl4 = ['--- a/x', '+++ b/x', '@@ -1,5 +1,5 @@', ' a', '-b', '+B', ' c']
-    call s:AssertEq(LLMAgent_RebuildHeaderlessDiff(l:dl4, l:orig), '', 'rebuild: headerful diff not reconstructed')
-    " Case 5: old side does not match file once -> must return '' (no guess).
-    let l:dl5 = ['@@', ' a', '-zzz', '+B', ' c']
-    call s:AssertEq(LLMAgent_RebuildHeaderlessDiff(l:dl5, l:orig), '', 'rebuild: non-matching old side returns empty')
-endfunction
-
-function! s:Test_ToolPatch_tries_patch1_before_validator_reject() abort
-    " A diff with stray lines (e.g. continuation fragments from a source
-    " string that contained a literal \n) should still reach patch(1).
-    " The validator must NOT reject it outright — patch(1) may be able to
-    " apply it, and if not, the LLM gets patch(1)'s actual error instead
-    " of a confusing "invalid unified diff syntax" message.
+function! s:Test_ToolPatch_stray_line_gets_actionable_error() abort
+    " A diff whose text contains a stray continuation line (the LLM decoded
+    " a literal \n inside a source string into a real newline) is not valid
+    " unified diff syntax. The tool must fail with an error that names the
+    " hunk it could not place and tells the LLM how to recover, instead of
+    " a bare "invalid syntax" rejection.
     let l:f = getcwd() . '/_llm_patch_stray.txt'
     call writefile(['printf "hello\nworld\n"', 'echo done'], l:f)
-    " The LLM decoded \n inside the string into a real newline, splitting
-    " the diff line. The continuation "world..." starts with " — not a
-    " diff prefix. Before the fix this was rejected as "invalid syntax".
     let l:diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-printf \"hello\nworld\n\"\n+printf \"HELLO\nworld\n\"\n"
     let l:r = LLMAgent_ToolPatch({'path': l:f, 'diff': l:diff, 'patch_force': v:true})
-    call s:AssertEq(l:r['ok'], 0, 'ok false (patch(1) rejects malformed diff)')
-    " The error should come from patch(1), NOT from the validator's
-    " "invalid unified diff syntax" rejection.
-    call s:Assert(stridx(l:r['error'], 'patch(1) said') >= 0, 'error comes from patch(1), not validator rejection')
-    call s:Assert(stridx(l:r['error'], 'malformed') >= 0 || stridx(l:r['error'], 'failed') >= 0, 'error mentions patch(1) failure')
+    call s:AssertEq(l:r['ok'], 0, 'ok false (the diff cannot be applied)')
+    call s:Assert(stridx(l:r['error'], 'could not locate hunk') >= 0, 'error names the hunk it could not place')
+    call s:Assert(stridx(l:r['error'], 'read_file') >= 0, 'error tells the LLM to re-read the file')
+    call s:Assert(stridx(l:r['error'], 'write_file') >= 0, 'error tells the LLM to switch to write_file')
     call delete(l:f)
 endfunction
 
@@ -1597,15 +1531,15 @@ function! s:Test_ToolPatch_tolerates_slightly_off_counts() abort
 endfunction
 
 function! s:Test_ToolPatch_failure_tells_how_to_recover() abort
-    " When patch(1) (and its recovery passes) all fail, the error must tell
-    " the LLM how to recover by switching to write_file with the full content.
+    " When the hunk cannot be applied, the error must tell the LLM how to
+    " recover by switching to write_file with the full content.
     let l:f = s:ToolTestWriteFile('_llm_patch_bothfail.txt', ['actual one', 'actual two'])
     call s:ToolTestMarkRead(l:f)
     " Hunk context does not exist in the file.
     let l:diff = "--- x\n+++ x\n@@ -10,2 +10,2 @@\n nonexistent line A\n-nonexistent line B\n+NEW\n"
     let l:r = LLMAgent_ExecuteTool('patch', {'path': l:f, 'diff': l:diff})
     call s:AssertEq(l:r['ok'], 0, 'ok false when the patch fails')
-    call s:Assert(stridx(l:r['error'], 'patch(1) said') >= 0, 'includes patch(1) output')
+    call s:Assert(stridx(l:r['error'], 'could not locate hunk 1 of 1') >= 0, 'error names the failing hunk')
     call s:Assert(stridx(l:r['error'], 'write_file') >= 0, 'tells the LLM to switch to write_file')
     call s:ToolTestCleanup('_llm_patch_bothfail.txt')
 endfunction
@@ -2272,7 +2206,7 @@ if !filereadable(s:llm_agent_path)
 endif
 execute 'source' s:llm_agent_path
 
-let s:all_tests = ['GetSidebarWidth_floor', 'GetInputHeight_floor', 'SetWindowTitle_sets_winbar_on_nvim', 'DisplaySetupBuffer_sets_markdown_filetype', 'SlashCommand_agent_switches', 'SlashCommand_unknown_shows_help', 'SlashHelp_renders_compact_block', 'Agent_switch_changes_prompt_and_title', 'Agent_cycle_wraps_through_roles', 'SidebarNextPanel_toggles_between_panels', 'GetContext_explicit_range', 'GetContext_single_line_returns_full_file', 'GetSystemPrompt_default', 'GetSystemPrompt_custom', 'GetAgentSystemPrompt_includes_components', 'GetToolDefinitions_shape', 'GetToolDefinitions_expected_names', 'ExecuteTool_unknown', 'ExecuteTool_list_buffers', 'ToolLs_real_dir', 'ToolLs_missing', 'ToolLs_rejects_parent_traversal', 'ToolFind_match', 'ToolFind_no_match', 'ToolGrep_finds_match', 'ToolGrep_no_match', 'ToolGrep_rejects_parent_traversal', 'ToolReadFile_known', 'ToolReadFile_line_range', 'ToolReadFile_missing', 'ToolReadFile_rejects_parent_traversal', 'ToolWriteFile_queues_no_disk', 'CallAPI_transport_error', 'APIRequest_transport_error', 'APIRequest_returns_dict', 'StopACP_is_idempotent', 'FinishAgentTurn_handles_empty_state', 'ResolveBufPath_handles_unknown_buf', 'ResolveBufPath_handles_agent_buffers', 'BuildLocationContext_none_mode', 'BuildLocationContext_cursor_mode', 'BuildLocationContext_range_mode', 'BuildLocationContext_includes_filetype', 'CaptureSelection_no_visual', 'CaptureSelection_with_visual', 'CaptureSelection_preserves_register', 'CaptureSelection_finds_marks', 'Reset_clears_messages', 'Reset_is_idempotent', 'GetAgentSystemPrompt_includes_active_buffer', 'DecodeEscapes_passthrough', 'DecodeEscapes_converts', 'ResolveToolPath_absolute', 'ResolveToolPath_empty', 'ResolveToolPath_relative', 'IsOutsideProject_inside', 'IsOutsideProject_outside', 'IsOutsideProject_dotdot', 'ToolReadFile_numbered_output', 'ToolReadFile_line_range_header', 'ToolReadFile_out_of_range', 'ToolWriteFile_escaped_newlines', 'ToolWriteFile_rejects_path_traversal', 'ToolWriteFile_empty_content', 'ToolWriteFile_requires_read_first', 'ToolWriteFile_rejects_diff_as_content', 'ToolWriteFile_rejects_partial_content', 'ToolGrep_plain_text_as_literal', 'FormatToolResult_ok', 'FormatToolResult_error', 'FormatToolResult_legacy_shape', 'DebugLog_off_by_default', 'DebugLog_appends_jsonl', 'DebugLog_swallows_errors', 'PrettyJson_roundtrip', 'ValidateSyntax_bash_ok', 'ValidateSyntax_bash_bad', 'ValidateSyntax_python_ok', 'ValidateSyntax_python_bad', 'ValidateSyntax_json_bad', 'ValidateSyntax_unknown_ext', 'QueueWrite_blocks_syntax_error', 'WriteFile_rejects_syntax_error', 'WriteFile_allows_valid_syntax', 'CurlExitHint_zero', 'CurlExitHint_28_timeout', 'CurlExitHint_unknown', 'PrefixHiGroup_known_prefixes', 'PrefixHiGroup_you_vs_agent_distinct', 'PrefixHiGroup_returns_nonempty', 'ToolPatch_rejects_empty_diff', 'ToolPatch_rejects_diff_with_no_hunks', 'ToolPatch_rejects_diff_with_chatty_lines', 'ToolPatch_valid_diff_succeeds', 'ToolPatch_wrong_context_fails_with_hint', 'ToolPatch_failure_tracked_in_session', 'ToolPatch_allows_no_newline_marker', 'ToolPatch_allows_git_extended_headers', 'ToolPatch_preserves_literal_escape_in_source_line', 'FixHunkHeader_repairs_near_misses', 'ToolPatch_sanitizes_garbage_hunk_headers', 'ToolPatch_strips_leading_prose', 'ToolPatch_normalizes_crlf_and_bom', 'ToolPatch_reconstructs_headerless_diff', 'RebuildHeaderlessDiff_unit', 'ToolPatch_tries_patch1_before_validator_reject', 'ToolPatch_breaks_retry_loop_after_two_fails', 'ToolWriteFile_clears_patch_fail_tracking',
+let s:all_tests = ['GetSidebarWidth_floor', 'GetInputHeight_floor', 'SetWindowTitle_sets_winbar_on_nvim', 'DisplaySetupBuffer_sets_markdown_filetype', 'SlashCommand_agent_switches', 'SlashCommand_unknown_shows_help', 'SlashHelp_renders_compact_block', 'Agent_switch_changes_prompt_and_title', 'Agent_cycle_wraps_through_roles', 'SidebarNextPanel_toggles_between_panels', 'GetContext_explicit_range', 'GetContext_single_line_returns_full_file', 'GetSystemPrompt_default', 'GetSystemPrompt_custom', 'GetAgentSystemPrompt_includes_components', 'GetToolDefinitions_shape', 'GetToolDefinitions_expected_names', 'ExecuteTool_unknown', 'ExecuteTool_list_buffers', 'ToolLs_real_dir', 'ToolLs_missing', 'ToolLs_rejects_parent_traversal', 'ToolFind_match', 'ToolFind_no_match', 'ToolGrep_finds_match', 'ToolGrep_no_match', 'ToolGrep_rejects_parent_traversal', 'ToolReadFile_known', 'ToolReadFile_line_range', 'ToolReadFile_missing', 'ToolReadFile_rejects_parent_traversal', 'ToolWriteFile_queues_no_disk', 'CallAPI_transport_error', 'APIRequest_transport_error', 'APIRequest_returns_dict', 'StopACP_is_idempotent', 'FinishAgentTurn_handles_empty_state', 'ResolveBufPath_handles_unknown_buf', 'ResolveBufPath_handles_agent_buffers', 'BuildLocationContext_none_mode', 'BuildLocationContext_cursor_mode', 'BuildLocationContext_range_mode', 'BuildLocationContext_includes_filetype', 'CaptureSelection_no_visual', 'CaptureSelection_with_visual', 'CaptureSelection_preserves_register', 'CaptureSelection_finds_marks', 'Reset_clears_messages', 'Reset_is_idempotent', 'GetAgentSystemPrompt_includes_active_buffer', 'DecodeEscapes_passthrough', 'DecodeEscapes_converts', 'ResolveToolPath_absolute', 'ResolveToolPath_empty', 'ResolveToolPath_relative', 'IsOutsideProject_inside', 'IsOutsideProject_outside', 'IsOutsideProject_dotdot', 'ToolReadFile_numbered_output', 'ToolReadFile_line_range_header', 'ToolReadFile_out_of_range', 'ToolWriteFile_escaped_newlines', 'ToolWriteFile_rejects_path_traversal', 'ToolWriteFile_empty_content', 'ToolWriteFile_requires_read_first', 'ToolWriteFile_rejects_diff_as_content', 'ToolWriteFile_rejects_partial_content', 'ToolGrep_plain_text_as_literal', 'FormatToolResult_ok', 'FormatToolResult_error', 'FormatToolResult_legacy_shape', 'DebugLog_off_by_default', 'DebugLog_appends_jsonl', 'DebugLog_swallows_errors', 'PrettyJson_roundtrip', 'ValidateSyntax_bash_ok', 'ValidateSyntax_bash_bad', 'ValidateSyntax_python_ok', 'ValidateSyntax_python_bad', 'ValidateSyntax_json_bad', 'ValidateSyntax_unknown_ext', 'QueueWrite_blocks_syntax_error', 'WriteFile_rejects_syntax_error', 'WriteFile_allows_valid_syntax', 'CurlExitHint_zero', 'CurlExitHint_28_timeout', 'CurlExitHint_unknown', 'PrefixHiGroup_known_prefixes', 'PrefixHiGroup_you_vs_agent_distinct', 'PrefixHiGroup_returns_nonempty', 'ToolPatch_rejects_empty_diff', 'ToolPatch_rejects_diff_with_no_hunks', 'ToolPatch_rejects_diff_with_chatty_lines', 'ToolPatch_valid_diff_succeeds', 'ToolPatch_wrong_context_fails_with_hint', 'ToolPatch_failure_tracked_in_session', 'ToolPatch_allows_no_newline_marker', 'ToolPatch_allows_git_extended_headers', 'ToolPatch_preserves_literal_escape_in_source_line', 'ToolPatch_sanitizes_garbage_hunk_headers', 'ToolPatch_strips_leading_prose', 'ToolPatch_normalizes_crlf_and_bom', 'ToolPatch_reconstructs_headerless_diff', 'ToolPatch_stray_line_gets_actionable_error', 'ToolPatch_breaks_retry_loop_after_two_fails', 'ToolWriteFile_clears_patch_fail_tracking',
     \ 'ToolReadFile_missing_path_arg', 'ToolReadFile_registers_read_state', 'ToolReadFile_truncates_huge_file', 'ToolReadFile_range_past_eof_clamps',
     \ 'ToolWriteFile_missing_args', 'ToolWriteFile_rejects_git_internal_paths', 'ToolWriteFile_new_file_no_read_needed', 'ToolWriteFile_preserves_literal_escapes_with_real_newlines', 'ApplyWrites_creates_missing_dirs', 'ReloadChangedBuffers_reloads_after_external_write', 'ShowApprovalDiff_renders_change',
     \ 'ToolPatch_missing_args', 'ToolPatch_requires_read_first', 'ToolPatch_refuses_path_traversal', 'ToolPatch_rejects_missing_file', 'ToolPatch_applies_and_queues_correct_content', 'ToolPatch_tolerates_slightly_off_counts', 'ToolPatch_failure_tells_how_to_recover', 'ToolPatch_then_write_clears_fail_tracking',

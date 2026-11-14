@@ -329,7 +329,7 @@ function! LLMAgent_GetToolDefinitions()
     let l:grep = {'type': 'function', 'function': {'name': 'grep', 'description': 'Grep a Vim regex inside files. Returns file:line:content triples. Stops after 100 matches.', 'parameters': l:grep_params}}
 
     let l:patch_params = {'type': 'object', 'properties': {'path': {'type': 'string', 'description': 'Path to the file to patch.'}, 'diff': {'type': 'string', 'description': 'A unified diff in diff -u format with @@ ... @@ context markers. Real newlines are required.'}}, 'required': ['path', 'diff']}
-    let l:patch = {'type': 'function', 'function': {'name': 'patch', 'description': 'Apply a unified diff to an existing file. Default choice for small-to-medium edits (up to ~10 lines or a few hunks). The tool sanitizes messy diffs (headerless @@, CRLF, BOM) so it is more forgiving than raw patch(1). If it fails, fall back to write_file with the FULL new file content.', 'parameters': l:patch_params}}
+    let l:patch = {'type': 'function', 'function': {'name': 'patch', 'description': 'Apply a unified diff to an existing file. Default choice for small-to-medium edits (up to ~10 lines or a few hunks). Hunks are located by their context/removed lines, so stale line numbers, wrong counts in the @@ header, headerless @@, CRLF and BOM are tolerated. If a hunk context does not match the file, the tool fails; fall back to write_file with the FULL new file content.', 'parameters': l:patch_params}}
 
     let l:list_buffers_params = {'type': 'object', 'properties': {}, 'required': []}
     let l:list_buffers = {'type': 'function', 'function': {'name': 'list_buffers', 'description': 'List all open Vim buffers by number and name.', 'parameters': l:list_buffers_params}}
@@ -359,9 +359,86 @@ function! LLMAgent_ToString(v)
         return a:v
     endif
     if type(a:v) == v:t_dict || type(a:v) == v:t_list
-        return json_encode(a:v)
+        try
+            return json_encode(a:v)
+        catch
+            return '<unprintable data>'
+        endtry
     endif
     return string(a:v)
+endfunction
+
+" Replace bytes that are not valid UTF-8 with '?'. The JSON encoder refuses
+" invalid UTF-8 (E474 in Neovim), so a tool result that embeds bytes from a
+" binary file would kill the whole turn when the conversation is sent back to
+" the model. Text in a non-UTF-8 encoding is returned unchanged.
+function! LLMAgent_SanitizeText(s)
+    if &encoding !=# 'utf-8'
+        return a:s
+    endif
+    " Fast path: the JSON encoder accepts the text unchanged. It rejects
+    " bytes that are not valid UTF-8, which is exactly the case to repair.
+    try
+        call json_encode(a:s)
+        return a:s
+    catch
+    endtry
+    let l:out = ''
+    let l:i = 0
+    let l:n = strlen(a:s)
+    while l:i < l:n
+        let l:b = char2nr(strpart(a:s, l:i, 1))
+        if l:b < 0x80
+            let l:out .= strpart(a:s, l:i, 1)
+            let l:i += 1
+            continue
+        endif
+        if l:b >= 0xC2 && l:b <= 0xDF
+            let l:len = 2
+        elseif l:b >= 0xE0 && l:b <= 0xEF
+            let l:len = 3
+        elseif l:b >= 0xF0 && l:b <= 0xF4
+            let l:len = 4
+        else
+            let l:out .= '?'
+            let l:i += 1
+            continue
+        endif
+        if l:i + l:len > l:n
+            let l:out .= '?'
+            let l:i += 1
+            continue
+        endif
+        let l:ok = 1
+        let l:k = 1
+        while l:k < l:len
+            let l:cb = char2nr(strpart(a:s, l:i + l:k, 1))
+            if l:cb < 0x80 || l:cb > 0xBF
+                let l:ok = 0
+                break
+            endif
+            let l:k += 1
+        endwhile
+        if l:ok
+            let l:out .= strpart(a:s, l:i, l:len)
+            let l:i += l:len
+        else
+            let l:out .= '?'
+            let l:i += 1
+        endif
+    endwhile
+    return l:out
+endfunction
+
+" True when the first few lines contain bytes that are not valid UTF-8.
+" Used to keep binary files out of the conversation, where the JSON encoder
+" would reject them.
+function! LLMAgent_LooksBinary(lines)
+    if empty(a:lines)
+        return 0
+    endif
+    let l:probe = join(a:lines[0 : min([len(a:lines) - 1, 3])], "\n")
+    return l:probe !=# LLMAgent_SanitizeText(l:probe)
 endfunction
 
 " Append one JSON-line event to the debug log, if g:llm_agent_debug is on.
@@ -537,111 +614,6 @@ function! LLMAgent_DecodeEscapes(s)
     let l:out = substitute(l:out, '\\"',  '"',  'g')
     let l:out = substitute(l:out, '\\\\', '\', 'g')
     return l:out
-endfunction
-
-" Repair a near-miss unified-diff hunk header line. patch(1) requires
-" "@@ -N[,M] +A[,B] @@" to start the line; anything else containing @@
-" makes it die with "Only garbage was found in the patch input". LLMs
-" produce recognizable near-misses, so fix them in place:
-"   - BOM or stray text glued before the @@ (keep only from the @@ on)
-"   - double spaces, tabs, NBSP, unicode minus/en-dash in the numbers
-"   - missing -/+ range signs ("@@ 51 51 @@")
-"   - git combined-diff "@@@ -a -b +c @@@" (drop to plain "@@ ... @@")
-" Non-hunk lines pass through untouched.
-function! LLMAgent_FixHunkHeader(line)
-    " Skip real diff content lines: a context line starting with ' ',
-    " added line '+' with content, removed line '-', or no-newline "\".
-    " Heuristic: the rest of the line MUST contain at least one @ to be
-    " a header candidate. A bare '+ foo bar' added line never contains @
-    " unless it's literally quoting a header; if so, the LLM should have
-    " used @@ on a fresh line. Likewise '- foo bar' is a removed line.
-    if a:line =~# '^[ +\\-]'
-        if stridx(a:line, '@') < 0
-            return a:line
-        endif
-        " '+' or '-' followed by a recognizable "@@ -N +N @@" header on
-        " the rest of the line: rewrite. Otherwise it is genuine content
-        " carrying an @ symbol — leave alone.
-        let l:tail = substitute(a:line, '^[ +-]', '', '')
-        if l:tail !~# '@@'
-            return a:line
-        endif
-    endif
-    " Normalize look-alike characters and whitespace on the whole line
-    " first, so the header-shape patterns below can recognize the parts.
-    let l:line = substitute(a:line, '[\u2012\u2013\u2212\uFE58\uFF0D]', '-', 'g')
-    let l:line = substitute(l:line, '[\u00A0\u202F\u2007\u2002\u2003\u2004\u2005\u2006\u2009\u200A\u3000]', ' ', 'g')
-    let l:line = substitute(l:line, '[\uFEFF\u200B]', '', 'g')
-    let l:line = substitute(l:line, '\t', ' ', 'g')
-    " Find the first @-run followed by a signed or bare number — the
-    " header opening. A BOM or prose glued in front of it is dropped by
-    " working from there.
-    let l:open = match(l:line, '@\+\s*[+\-]\?\d')
-    if l:open < 0
-        " No header pattern at all. Leave the line alone — StripDiffProse
-        " should have removed it earlier; if it didn't, better to keep
-        " the line than risk corrupting it.
-        return a:line
-    endif
-    let l:body = strpart(l:line, l:open)
-    " Split at the LAST @-run: it is the closer; anything after it is the
-    " section heading. When the only @-run is the opener, the closer is
-    " missing and we re-add one below.
-    let l:last_at = strridx(l:body, '@')
-    let l:run_start = l:last_at
-    while l:run_start > 0 && l:body[l:run_start - 1] ==# '@'
-        let l:run_start -= 1
-    endwhile
-    let l:heading = ''
-    if l:run_start > l:open
-        let l:heading = strpart(l:body, l:last_at + 1)
-        let l:body = strpart(l:body, 0, l:run_start)
-    endif
-    " Drop stray noise chars that ended up between the @ runs. After the
-    " split, the body is "@@ -N +N @@"; anything else between the two
-    " @@ runs is LLM chatty punctuation we should discard.
-    let l:keep = '@+-0123456789, '
-    let l:body2 = ''
-    let l:i = 0
-    while l:i < strlen(l:body)
-        let l:ch = strpart(l:body, l:i, 1)
-        if stridx(l:keep, l:ch) >= 0
-            let l:body2 .= l:ch
-        endif
-        let l:i += 1
-    endwhile
-    let l:body = l:body2
-    " Drop any chars that wedged themselves between two @ runs, like the
-    " "5" in "@5@@" -> "@@". Vim regex: from one @ through the next @,
-    " remove anything that is not a sign, comma, digit or whitespace.
-    let l:body = substitute(l:body, '@[^@+-0-9 ,]\+@', '@@', 'g')
-    let l:body = substitute(l:body, '@[^@+-0-9 ,]\+@', '@@', 'g')
-    " Combined-diff "@@@" openers/closers collapse to "@@".
-    let l:body = substitute(l:body, '@\+', '@@', 'g')
-    " Squeeze runs of spaces to one, and spaces after commas to none.
-    let l:body = substitute(l:body, '\s\+', ' ', 'g')
-    let l:body = substitute(l:body, ',\s*', ',', 'g')
-    " Canonical spacing: one space after the opening @@ and before the
-    " closing @@; none after commas.
-    let l:body = substitute(l:body, '^@+\s*', '@@ ', '')
-    let l:body = substitute(l:body, '\s\+$', '', '')
-    " Missing range signs: "@@ 51 51" -> "@@ -51 +51" (bare line numbers).
-    let l:body = substitute(l:body, '^@@\s\+\(\d\+\)\(\,\d\+\)\=\s\+\(\d\+\)\(\,\d\+\)\= *$', '@@ -\1\2 +\3\4 @@', '')
-    if l:body !~# '@@$'
-        let l:body .= ' @@'
-    endif
-    let l:body = substitute(l:body, '\s\+@@$', ' @@', '')
-    " If, after the rewrite, the header still doesn't look valid, leave
-    " the original line alone — patch(1) will give a more useful error
-    " than our sanitizer guessing.
-    if l:body !~# '^@@ \-\d\+\(,\d\+\)\? +\d\+\(,\d\+\)\? @@\(.*\)$'
-        return a:line
-    endif
-    " Re-attach the heading (with any trailing whitespace that was there
-    " originally — useful for "fHelp()" style section names that patch
-    " preserves verbatim). The validator may add a closing @@ if the
-    " original had none; the heading remains in both cases.
-    return l:body . l:heading
 endfunction
 
 " Resolve a path the LLM gives us against the working buffer's directory
@@ -929,7 +901,7 @@ function! LLMAgent_GetAgentSystemPrompt()
     endif
     let l:rules = "\n\nWORKFLOW (follow this order):"
     let l:rules .= "\n1. If you have NOT yet called read_file on the target file in this conversation, do that first. You cannot patch or rewrite a file you have not read."
-    let l:rules .= "\n2. Prefer patch for small-to-medium edits (up to ~10 lines or a few hunks). It sends only the changed lines, is cheap, and the tool sanitizes messy diffs (headerless @@, CRLF, BOM) so it is more forgiving than raw patch(1). Before calling patch, you must have just read the file so you know the exact current line content."
+    let l:rules .= "\n2. Prefer patch for small-to-medium edits (up to ~10 lines or a few hunks). It sends only the changed lines, is cheap, and locates each hunk by its context/removed lines, so stale line numbers, wrong counts, headerless @@, CRLF and BOM are tolerated. Before calling patch, you must have just read the file so you know the exact current line content."
     let l:rules .= "\n3. Use write_file for LARGE or STRUCTURAL changes: new files, rewriting most of a file, refactor / restructure / reformat, or when more than ~10 lines change. write_file REPLACES the entire file with what you send — never send only the changed lines (that destroys the rest). Always send every line of the new file, including unchanged ones."
     let l:rules .= "\n4. If patch fails once, call read_file again to refresh, then call write_file with the full file. Do NOT retry patch with a guess."
     let l:rules .= "\n5. To find files, use find with a glob (e.g. '**/*.py'). To search, use grep with a regex. To list a directory, use ls."
@@ -946,6 +918,25 @@ function! LLMAgent_GetAgentSystemPrompt()
     let l:rules .= "\n- No markdown, no code fences, no prose, no comments, and no trailing commas inside the arguments JSON. Use the exact parameter names the tool defines."
     let l:rules .= "\n- Call the smallest set of tools that gets the job done. Do not call a tool you do not need. You may re-read a file if it may have changed since you last read it (e.g. the user edited it), but avoid unnecessary re-reads."
     return l:prompt . l:rules
+endfunction
+
+" Return a copy of a:messages whose leading system message is rebuilt from
+" the current file context. The focused file can change between turns, so
+" the "Working on file" / "Active buffer" block must not stay frozen at
+" conversation start; every turn reads it again. Non-system histories get a
+" system message prepended. An empty history is returned unchanged.
+function! LLMAgent_FreshSystemMessages(messages)
+    if empty(a:messages)
+        return a:messages
+    endif
+    let l:msgs = copy(a:messages)
+    let l:sys = {'role': 'system', 'content': LLMAgent_GetAgentSystemPrompt()}
+    if l:msgs[0]['role'] ==# 'system'
+        let l:msgs[0] = l:sys
+    else
+        call insert(l:msgs, l:sys)
+    endif
+    return l:msgs
 endfunction
 
 """"""""""""""""""""""""""""""""""""""""""""""""""""""
@@ -986,7 +977,11 @@ endfunction
 " is used as the fallback when background jobs are unavailable.
 function! LLMAgent_CallAPI(messages, ...)
     let l:tools = (a:0 > 0 && type(a:1) == type([])) ? a:1 : []
-    let l:body_json = json_encode(LLMAgent_APIRequestBody(a:messages, l:tools))
+    try
+        let l:body_json = json_encode(LLMAgent_APIRequestBody(a:messages, l:tools))
+    catch
+        return {'error': 'Could not encode the conversation as JSON (' . v:exception . '). The history contains text that is not valid UTF-8. Run :LLMChatReset to start a fresh conversation.'}
+    endtry
     let l:tmpfile = tempname()
     call writefile([l:body_json], l:tmpfile)
     call LLMAgent_DebugLogApiRequest(l:body_json, l:tools)
@@ -1021,7 +1016,12 @@ function! LLMAgent_APIRequestAsync(messages, tools_opt, Callback)
     endif
 
     let l:tools = (type(a:tools_opt) == type([])) ? a:tools_opt : []
-    let l:body_json = json_encode(LLMAgent_APIRequestBody(a:messages, l:tools))
+    try
+        let l:body_json = json_encode(LLMAgent_APIRequestBody(a:messages, l:tools))
+    catch
+        call call(a:Callback, [{'error': 'Could not encode the conversation as JSON (' . v:exception . '). The history contains text that is not valid UTF-8. Run :LLMChatReset to start a fresh conversation.'}])
+        return
+    endtry
     let l:bodyfile = tempname()
     call writefile([l:body_json], l:bodyfile)
     call LLMAgent_DebugLogApiRequest(l:body_json, l:tools)
@@ -1889,23 +1889,30 @@ function! LLMAgent_ToolReadFile(args)
         return {'ok': 0, 'error': 'read_file: file not found (' . l:path . '). Use find or ls to locate it first.'}
     endif
     let l:lines = readfile(l:path)
+    if LLMAgent_LooksBinary(l:lines)
+        return {'ok': 0, 'error': 'read_file: ' . l:path . ' looks like a binary file, so it cannot be sent to the model. Use grep or find to locate text, or run a shell command to inspect it.'}
+    endif
+    let l:total = len(l:lines)
     let l:start = get(a:args, 'start_line', 0)
     let l:end = get(a:args, 'end_line', 0)
-    if l:start > 0 && l:end >= l:start
-        if l:end > len(l:lines)
-            let l:end = len(l:lines)
+    if l:start > 0
+        if l:start > l:total
+            return {'ok': 0, 'error': 'read_file: start_line ' . l:start . ' is past end of file (' . l:total . ' lines)'}
         endif
-        if l:start > len(l:lines)
-            return {'ok': 0, 'error': 'read_file: start_line ' . l:start . ' is past end of file (' . len(l:lines) . ' lines)'}
+        if l:end <= 0 || l:end > l:total
+            let l:end = l:total
+        endif
+        if l:end < l:start
+            return {'ok': 0, 'error': 'read_file: end_line ' . l:end . ' is before start_line ' . l:start}
         endif
         let l:lines = l:lines[l:start - 1 : l:end - 1]
-        let l:header = 'Lines ' . l:start . '-' . (l:start + len(l:lines) - 1) . ' of ' . l:path . ' (' . len(l:lines) . ' of ' . len(readfile(l:path)) . ' total):'
+        let l:header = 'Lines ' . l:start . '-' . l:end . ' of ' . l:path . ' (' . len(l:lines) . ' of ' . l:total . ' total):'
     else
-        let l:header = 'Full file: ' . l:path . ' (' . len(l:lines) . ' lines):'
+        let l:header = 'Full file: ' . l:path . ' (' . l:total . ' lines):'
     endif
     " Number every line so the LLM can refer to specific lines.
     let l:numbered = []
-    let l:n = max([1, get(a:args, 'start_line', 1)])
+    let l:n = (l:start > 0) ? l:start : 1
     for l:line in l:lines
         call add(l:numbered, printf('%4d| %s', l:n, l:line))
         let l:n += 1
@@ -2000,9 +2007,7 @@ function! LLMAgent_ToolPatch(args)
     " \n into real newlines, so a:args['diff'] has real newlines as line
     " separators. Any literal \n / \t remaining in the content is part of
     " the SOURCE CODE (e.g. printf "...\n...") and must be preserved —
-    " decoding it would split diff lines and corrupt the patch. We only
-    " fall back to DecodeEscapes when there are no real newlines at all,
-    " which means the LLM sent literal \n as line separators (rare).
+    " decoding it would split diff lines and corrupt the patch.
     let l:diff = a:args['diff']
     if stridx(l:diff, "\n") < 0
         let l:diff = LLMAgent_DecodeEscapes(l:diff)
@@ -2010,215 +2015,243 @@ function! LLMAgent_ToolPatch(args)
     if !filereadable(l:path)
         return {'ok': 0, 'error': 'patch: file not found (' . l:path . '). If the file is new, use write_file instead.'}
     endif
-    " Refuse to patch a file the LLM has not read this session. patch is
-    " extremely sensitive to whitespace; a guessed diff is almost
-    " guaranteed to fail. Force the LLM to either read first, or to
-    " switch to write_file.
+    " Refuse to patch a file the LLM has not read this session: a guessed
+    " diff cannot match the current line content.
     if !get(a:args, 'patch_force', 0) && !has_key(s:llm_agent_read_files, l:path)
         return {'ok': 0, 'error': 'patch: refused — you have not called read_file on ' . l:path . ' in this conversation. Call read_file first so you know the EXACT current line content, then either (a) build a precise patch or (b) switch to write_file with the full new content. To override this safety check, pass patch_force: true.'}
     endif
-    " Retry-loop breaker: if this path has already failed patch 2+ times
-    " this session AND the submitted diff is identical to the one that just
-    " failed, refuse to try again — the LLM is re-submitting the same broken
-    " diff in a loop (common with files that have source lines containing a
-    " literal \n). A different diff is always allowed through so a fresh,
-    " valid attempt can clear the tracker. Force only the identical-retry
-    " case toward write_file.
+    " Retry-loop breaker: refuse only an identical re-submission of a diff
+    " that already failed twice. A different diff is always allowed through
+    " so a good attempt can clear the tracker.
     if get(s:llm_agent_patch_fails, l:path, 0) >= 2
                 \ && get(s:llm_agent_patch_fail_diffs, l:path, '') ==# l:diff
-        return {'ok': 0, 'error': 'patch: ' . l:path . ' has already failed exactly ' . get(s:llm_agent_patch_fails, l:path, 0) . ' times with this same diff. It will not be applied — the file likely has source lines with literal newlines (e.g. printf "...\n...") that you keep splitting across diff lines. STOP re-sending this diff; call read_file to get the EXACT current content, then call write_file with the COMPLETE new file in `content`.'}
+        return {'ok': 0, 'error': 'patch: ' . l:path . ' has already failed exactly ' . get(s:llm_agent_patch_fails, l:path, 0) . ' times with this same diff. It will not be applied. STOP re-sending this diff; call read_file to get the EXACT current content, then call write_file with the COMPLETE new file in `content`.'}
     endif
 
-    " --- Pre-validate the diff -----------------------------------------
-    " Catch the most common LLM mistakes before invoking patch(1), so the
-    " error message is specific and actionable instead of "malformed patch".
-    let l:lines = split(l:diff, "\n", 1)
-    " Normalize line endings: mixed CRLF/LF wrecks patch(1) (a bare trailing
-    " \r on a -/+ line makes the whole hunk "FAILED"). Strip any trailing CR.
-    " Also drop a leading BOM on any line — a stray U+FEFF before a -/+ or
-    " ---/+++ line makes patch(1) reject the whole hunk as malformed. BOMs
-    " are a common LLM artifact when it echoes file content verbatim.
-    let l:norm = []
-    for l:l in l:lines
-        if stridx(l:l, "\r") >= 0 && l:l =~# "\r$"
-            let l:l = strpart(l:l, 0, strlen(l:l) - 1)
-        endif
-        let l:l = substitute(l:l, '^' . "\uFEFF", '', '')
-        call add(l:norm, l:l)
-    endfor
-    let l:lines = l:norm
+    let l:lines = LLMAgent_NormalizeDiffLines(split(l:diff, "\n", 1))
     if empty(l:lines)
         call LLMAgent_RecordPatchFail(l:path, l:diff)
         return {'ok': 0, 'error': 'patch: empty diff. If you only need to rewrite the file, use write_file.'}
     endif
-    " Strip a single leading/trailing blank line the LLM often adds.
-    while !empty(l:lines) && l:lines[0] =~ '^\s*$'
-        let l:lines = l:lines[1:]
-    endwhile
-    while !empty(l:lines) && l:lines[-1] =~ '^\s*$'
-        let l:lines = l:lines[:-2]
-    endwhile
-    if empty(l:lines)
-        call LLMAgent_RecordPatchFail(l:path, l:diff)
-        return {'ok': 0, 'error': 'patch: diff contains only blank lines. If you only need to rewrite the file, use write_file.'}
-    endif
-    " --- Strip leading prose ---------------------------------------------
-    " patch(1) "Only garbage was found" can be triggered by a line before
-    " the first ---/+++ pair that mentions "@@ -N +N @@" mid-line (e.g. an
-    " LLM's prose preface). Drop everything before the first structural
-    " line first, then sanitize the hunk headers themselves.
     let l:lines = LLMAgent_StripDiffProse(l:lines)
-
-    " --- Sanitize hunk headers -------------------------------------------
-    " patch(1) only accepts "@@ -N[,M] +A[,B] @@" at the START of a line.
-    " LLMs emit near-misses that pass a naive ^@@ check: missing -/+
-    " signs ("@@ 51 51 @@"), double spaces or tabs around the numbers,
-    " NBSP / unicode minus characters, a BOM glued onto the @@, or git
-    " combined-diff "@@@ -N -N +N @@@" headers. All of these make patch(1)
-    " abort with "Only garbage was found in the patch input" — a dead end
-    " for the LLM, since the error names nothing fixable. Normalize every
-    " hunk header we can recognize; leave every other line untouched.
-    let l:fixed_lines = []
-    for l:line in l:lines
-        call add(l:fixed_lines, LLMAgent_FixHunkHeader(l:line))
-    endfor
-    let l:lines = l:fixed_lines
-
-    " A valid unified diff must have at least one @@ hunk.
-    " Allowed line prefixes: @@ hunk header, --- /+++ file headers, context
-    " line (space), + /- added/removed, \ "No newline" marker, blank line,
-    " and the git extended-diff headers (diff --git, index, mode, rename,
-    " copy, similarity, etc.) which LLMs often emit even when we asked for
-    " plain unified diff.
-    " We count bad-prefix lines for a HINT in the final error, but we do NOT
-    " reject here — patch(1) is often more lenient than our validator and
-    " can apply diffs with stray lines (e.g. continuation fragments from
-    " source strings that contained a literal \n). Rejecting early caused
-    " false positives where the LLM kept retrying the same diff.
-let l:hunk_count = 0
-    let l:bad_prefix_count = 0
-    for l:line in l:lines
-        " Count a BOM-prefixed "@@ ..." as a hunk header too — the
-        " sanitizer just stripped that BOM so the line is usable.
-        let l:line_nobom = substitute(l:line, '^' . "\uFEFF", '', '')
-        if l:line =~# '^@@' || l:line_nobom =~# '^@@'
-            let l:hunk_count += 1
-        elseif l:line !~ '^\(@@\|---\|+++\|diff \|index \|old mode \|new mode \|deleted file \|new file \|similarity \|rename \|copy \|[\\ +-]\|$\)'
-            let l:bad_prefix_count += 1
-        endif
-    endfor
-    if l:hunk_count == 0
-        call LLMAgent_RecordPatchFail(l:path, l:diff)
-        return {'ok': 0, 'error': 'patch: diff has no @@ hunk header. Unified diffs must contain at least one "@@ -X,Y +A,B @@" line. If you only need to rewrite the file, use write_file.'}
-    endif
-
-    " --- Try `patch` (POSIX) -----------------------------------------------
-    " patch(1) is the workhorse. We deliberately do NOT use `git apply`:
-    " the target file may live outside any git working tree, and we cannot
-    " assume the user's checkout layout. patch(1) applies to the temp copy
-    " and we queue the resulting content for approval, so nothing touches
-    " the tree.
     let l:original = readfile(l:path)
-    let l:diff_file = tempname()
-    let l:orig_file = tempname()
-    let l:out_file = tempname()
-    " patch(1) needs a trailing newline; some LLMs omit it. writefile
-    " always adds one.
-    call writefile(l:lines, l:diff_file)
-    call writefile(l:original, l:orig_file)
-    let l:cmd = 'patch -s -o ' . shellescape(l:out_file) . ' ' . shellescape(l:orig_file) . ' ' . shellescape(l:diff_file) . ' 2>&1'
-    let l:err = system(l:cmd)
-    call delete(l:diff_file)
-    call delete(l:orig_file)
-
-    if v:shell_error == 0
-        let l:patched = readfile(l:out_file)
-        call delete(l:out_file)
-        let l:content = join(l:patched, "\n")
-        let l:queue_err = LLMAgent_QueueWrite(l:path, l:content)
-        if !empty(l:queue_err)
-            call LLMAgent_RecordPatchFail(l:path, l:diff)
-            return {'ok': 0, 'error': 'patch: applied by patch(1) but ' . l:queue_err}
-        endif
-        let l:msg = 'Patch applied via patch(1) and queued for approval: ' . l:path . ' (' . len(l:content) . ' bytes).'
-        return {'ok': 1, 'content': l:msg}
+    let l:parsed = LLMAgent_ParseDiffHunks(l:lines)
+    if has_key(l:parsed, 'error')
+        call LLMAgent_RecordPatchFail(l:path, l:diff)
+        call LLMAgent_DebugDumpPatchDiff(l:path, l:lines, l:parsed['error'])
+        return {'ok': 0, 'error': 'patch: ' . l:parsed['error']}
     endif
-    call delete(l:out_file)
+    let l:applied = LLMAgent_ApplyDiffNatively(l:original, l:parsed['hunks'])
+    if has_key(l:applied, 'error')
+        call LLMAgent_RecordPatchFail(l:path, l:diff)
+        call LLMAgent_DebugDumpPatchDiff(l:path, l:lines, l:applied['error'])
+        return {'ok': 0, 'error': 'patch: ' . l:applied['error'] . "\n\nDO NOT RETRY the same diff. Call read_file on " . l:path . ' to get the EXACT current content, then call write_file with the COMPLETE new file in `content`. (The raw failing diff was saved to /tmp/LLMAgent_LastPatchFail.diff — share it if you want help diagnosing.)'}
+    endif
+    let l:content = join(l:applied['lines'], "\n")
+    let l:queue_err = LLMAgent_QueueWrite(l:path, l:content)
+    if !empty(l:queue_err)
+        call LLMAgent_RecordPatchFail(l:path, l:diff)
+        return {'ok': 0, 'error': 'patch: applied but ' . l:queue_err}
+    endif
+    return {'ok': 1, 'content': 'Patch applied and queued for approval: ' . l:path . ' (' . len(l:content) . ' bytes).'}
+endfunction
 
-    " --- Recovery: drop leading prose / code fences / out-of-place lines ---
-    " patch(1) "Only garbage was found" comes from a line earlier in the
-    " diff that GNU patch decides could be a hunk header but isn't. Strip
-    " every line before the first real header ("---", "+++", "@@", or
-    " "diff --git") and retry. This rescues diffs the LLM wrapped in
-    " markdown fences or prefaced with prose that @@@ mentions misfire on.
-    let l:recovered = LLMAgent_StripDiffProse(l:lines)
-    if l:recovered !=# l:lines
-        let l:diff_file3 = tempname()
-        let l:out_file3 = tempname()
-        call writefile(l:recovered, l:diff_file3)
-        call writefile(l:original, l:orig_file)
-        let l:cmd3 = 'patch -s -o ' . shellescape(l:out_file3) . ' ' . shellescape(l:orig_file) . ' ' . shellescape(l:diff_file3) . ' 2>&1'
-        let l:err3 = system(l:cmd3)
-        call delete(l:diff_file3)
-        if v:shell_error == 0
-            let l:patched = readfile(l:out_file3)
-            call delete(l:out_file3)
-            let l:content = join(l:patched, "\n")
-            let l:queue_err = LLMAgent_QueueWrite(l:path, l:content)
-            if !empty(l:queue_err)
-                call LLMAgent_RecordPatchFail(l:path, l:diff)
-                return {'ok': 0, 'error': 'patch: applied after stripping prose but ' . l:queue_err}
+" Normalize a unified diff's line endings and stray BOMs, then drop the
+" leading/trailing blank lines LLMs add around the block.
+function! LLMAgent_NormalizeDiffLines(lines)
+    let l:out = []
+    for l:line in a:lines
+        let l:line = substitute(l:line, '\r$', '', '')
+        let l:line = substitute(l:line, '^' . "\uFEFF", '', '')
+        call add(l:out, l:line)
+    endfor
+    while !empty(l:out) && l:out[0] =~ '^\s*$'
+        call remove(l:out, 0)
+    endwhile
+    while !empty(l:out) && l:out[-1] =~ '^\s*$'
+        call remove(l:out, -1)
+    endwhile
+    return l:out
+endfunction
+
+" True when a line opens a hunk. The header's line numbers are treated as a
+" hint only, so a header with a prose prefix is still recognized.
+function! LLMAgent_IsHunkHeader(line)
+    if a:line =~# '^\s*@@'
+        return 1
+    endif
+    return a:line =~# '^[^ +\-\\].*@@\s*[-+0-9]'
+endfunction
+
+" Parse a unified diff into hunks of {'old': List, 'new': List, 'hint': N}.
+" Each hunk's old side is its context + removed lines, the new side its
+" context + added lines. Counts in the @@ header are ignored and derived
+" from the body: wrong counts are a common LLM mistake that patch(1)
+" rejects, and the body is the ground truth. 'hint' is the header's old
+" start line (0-based, -1 when absent), used only to disambiguate matches.
+" Returns {'hunks': [...]} or {'error': '...'}.
+function! LLMAgent_ParseDiffHunks(lines)
+    let l:hunks = []
+    let l:cur = v:null
+    let l:i = 0
+    while l:i < len(a:lines)
+        let l:line = a:lines[l:i]
+        if LLMAgent_IsHunkHeader(l:line)
+            if l:cur isnot v:null
+                call add(l:hunks, l:cur)
             endif
-            let l:msg = 'Patch applied (after stripping leading prose) and queued for approval: ' . l:path . ' (' . len(l:content) . ' bytes).'
-            return {'ok': 1, 'content': l:msg}
+            let l:hint = -1
+            let l:m = matchlist(l:line, '@@\s*-\(\d\+\)')
+            if !empty(l:m)
+                let l:hint = max([0, str2nr(l:m[1]) - 1])
+            endif
+            let l:cur = {'old': [], 'new': [], 'hint': l:hint}
+        elseif l:cur is v:null
+            " File headers, git extended headers, prose: skip to the first hunk.
+        elseif l:line =~# '^\\'
+            " "\ No newline at end of file": no content on either side.
+        elseif empty(l:line) && (l:i + 1 >= len(a:lines) || a:lines[l:i + 1] =~# '^\(@@\|---\s\|+++\s\|diff --git\|index \)')
+            " Blank separator before the next hunk or after the last one.
+        elseif l:line =~# '^[ +\-]'
+            if l:line =~# '^+'
+                call add(l:cur['new'], strpart(l:line, 1))
+            elseif l:line =~# '^-'
+                call add(l:cur['old'], strpart(l:line, 1))
+            else
+                call add(l:cur['old'], strpart(l:line, 1))
+                call add(l:cur['new'], strpart(l:line, 1))
+            endif
+        elseif empty(l:line)
+            " A blank line inside a hunk: an empty context line whose leading
+            " space the LLM dropped.
+            call add(l:cur['old'], '')
+            call add(l:cur['new'], '')
+        else
+            " Anything else is trailing prose or a code fence: the diff ends.
+            break
         endif
-        call delete(l:out_file3)
+        let l:i += 1
+    endwhile
+    if l:cur isnot v:null
+        call add(l:hunks, l:cur)
     endif
-
-    " --- Recovery: reconstruct headerless diffs ---------
-    " A common LLM output (this model in particular) is a diff with NO
-    " "---/+++" file headers AND a hunk header that is just "@@" with no
-    " line numbers, e.g.
-    "     @@
-    "      echo "[Example]"
-    "     -printf "run test: .sh -a"
-    "     +printf "./setup.sh --setup"
-    " patch(1) rejects this as "Only garbage" even though the body matches
-    " the file byte-for-byte. Rebuild it: find the old
-    " side (context + removed lines) in the current file, then emit
-    " canonical ---/+++ and "@@ -N,M +N,M @@" headers so patch(1) applies.
-    let l:rebuilt = LLMAgent_RebuildHeaderlessDiff(l:lines, l:original)
-    if !empty(l:rebuilt)
-        let l:content = join(l:rebuilt, "\n")
-        let l:queue_err = LLMAgent_QueueWrite(l:path, l:content)
-        if !empty(l:queue_err)
-            call LLMAgent_RecordPatchFail(l:path, l:diff)
-            return {'ok': 0, 'error': 'patch: rebuilt headerless diff but ' . l:queue_err}
+    if empty(l:hunks)
+        return {'error': 'diff has no @@ hunk header. A unified diff must contain at least one "@@ ... @@" line. If you only need to rewrite the file, use write_file.'}
+    endif
+    for l:hunk in l:hunks
+        if empty(l:hunk['old']) && empty(l:hunk['new'])
+            return {'error': 'a hunk has no lines, so the input is not valid unified diff syntax. If you only need to rewrite the file, use write_file.'}
         endif
-        let l:msg = 'Patch applied (reconstructed from a headerless diff) and queued for approval: ' . l:path . ' (' . len(l:content) . ' bytes).'
-        return {'ok': 1, 'content': l:msg}
-    endif
+    endfor
+    return {'hunks': l:hunks}
+endfunction
 
-    " --- Both failed: tell the LLM what to do next --------------------------
-    " Record this path so the dispatcher can see at a glance that the LLM
-    " is in a patch-loop, and the system prompt can be reinforced.
-    call LLMAgent_RecordPatchFail(l:path, l:diff)
-    " Always capture the raw diff to a debug file so we can diagnose the
-    " failure even without the LLM turning on :LLMDebug. The path is stable
-    " so the user can grab it next time patch fails.
-    call LLMAgent_DebugDumpPatchDiff(l:path, l:lines, l:err)
-    let l:hint = 'patch failed. patch(1) said: ' . substitute(l:err, "\n", ' ', 'g')
-    if l:bad_prefix_count > 0
-        let l:hint .= "\n\nThe diff also has " . l:bad_prefix_count . " line(s) that don't look like valid unified diff syntax (expected prefixes: \" \", \"+\", \"-\", \"\\\", \"@@\", \"---\", \"+++\", or a git extended header). This often happens when a SOURCE LINE contains a literal newline (e.g. printf \"...\\n\"...\") and you split it across two diff lines without a trailing \"\\\\\". patch(1) could not apply the diff as written."
+" Compare one diff-side line with one file line. 'exact' is byte equality;
+" 'rtrail' ignores trailing whitespace (also absorbs CRLF differences);
+" 'ws' collapses all whitespace runs.
+function! LLMAgent_DiffLineEq(a, b, mode)
+    if a:a ==# a:b
+        return 1
     endif
-    let l:hint .= "\n\nDO NOT RETRY patch with a guess. Call read_file on " . l:path . " to get the EXACT current content, then call write_file with the COMPLETE new file in `content`."
-    let l:hint .= "\n\n(The raw failing diff was saved to /tmp/LLMAgent_LastPatchFail.diff — share it if you want help diagnosing.)"
-    return {'ok': 0, 'error': l:hint}
+    if a:mode ==# 'exact'
+        return 0
+    endif
+    if a:mode ==# 'rtrail'
+        return substitute(a:a, '\s\+$', '', '') ==# substitute(a:b, '\s\+$', '', '')
+    endif
+    return substitute(a:a, '\s\+', ' ', '') ==# substitute(a:b, '\s\+', ' ', '')
+endfunction
+
+" All start indices >= a:from where a:needle occurs in a:lines under a:mode.
+function! LLMAgent_FindSpanStarts(lines, needle, from, mode)
+    let l:starts = []
+    let l:n = len(a:needle)
+    let l:i = max([0, a:from])
+    while l:i + l:n <= len(a:lines)
+        let l:k = 0
+        while l:k < l:n && LLMAgent_DiffLineEq(a:lines[l:i + l:k], a:needle[l:k], a:mode)
+            let l:k += 1
+        endwhile
+        if l:k == l:n
+            call add(l:starts, l:i)
+        endif
+        let l:i += 1
+    endwhile
+    return l:starts
+endfunction
+
+" Apply parsed hunks to the original file lines in-process. Each hunk's old
+" side is located by content, not by its header line numbers, so stale
+" numbers and wrong counts still apply. Matching is tried exact, then
+" trailing-whitespace-insensitive, then whitespace-collapsed. Returns
+" {'lines': [...]} or {'error': '...'}.
+function! LLMAgent_ApplyDiffNatively(original, hunks)
+    let l:placements = []
+    let l:cursor = 0
+    for l:h in range(len(a:hunks))
+        let l:hunk = a:hunks[l:h]
+        if empty(l:hunk['old'])
+            if !empty(a:original)
+                return {'error': 'hunk ' . (l:h + 1) . ' of ' . len(a:hunks) . ' has only added lines, so there is nothing to locate it against an existing file. Use write_file with the COMPLETE new file instead.'}
+            endif
+            call add(l:placements, {'start': 0, 'old': 0, 'new': l:hunk['new']})
+            continue
+        endif
+        let l:loc = {}
+        for l:mode in ['exact', 'rtrail', 'ws']
+            let l:starts = LLMAgent_FindSpanStarts(a:original, l:hunk['old'], l:cursor, l:mode)
+            if empty(l:starts)
+                continue
+            endif
+            let l:start = l:starts[0]
+            if len(l:starts) > 1
+                if l:hunk['hint'] < 0
+                    return {'error': 'hunk ' . (l:h + 1) . ' of ' . len(a:hunks) . ': the context matches ' . len(l:starts) . ' places in the file. Add surrounding context lines, or use write_file with the COMPLETE new file.'}
+                endif
+                " Prefer the occurrence closest to the header's line number.
+                let l:best = l:starts[0]
+                for l:s in l:starts
+                    if abs(l:s - l:hunk['hint']) < abs(l:best - l:hunk['hint'])
+                        let l:best = l:s
+                    endif
+                endfor
+                let l:start = l:best
+            endif
+            let l:loc = {'start': l:start, 'old': len(l:hunk['old'])}
+            break
+        endfor
+        if empty(l:loc)
+            return {'error': 'could not locate hunk ' . (l:h + 1) . ' of ' . len(a:hunks) . ' in the file. First expected line: ' . strpart(l:hunk['old'][0], 0, 80) . '. The file may have changed since you read it, or the context lines differ in content. Call read_file again, then use write_file with the COMPLETE new file.'}
+        endif
+        call add(l:placements, {'start': l:loc['start'], 'old': l:loc['old'], 'new': l:hunk['new']})
+        let l:cursor = l:loc['start'] + l:loc['old']
+    endfor
+
+    let l:out = []
+    let l:pos = 0
+    for l:p in l:placements
+        if l:p['start'] < l:pos
+            return {'error': 'the hunks overlap in the file. Use write_file with the COMPLETE new file.'}
+        endif
+        while l:pos < l:p['start']
+            call add(l:out, a:original[l:pos])
+            let l:pos += 1
+        endwhile
+        for l:line in l:p['new']
+            call add(l:out, l:line)
+        endfor
+        let l:pos = l:p['start'] + l:p['old']
+    endfor
+    while l:pos < len(a:original)
+        call add(l:out, a:original[l:pos])
+        let l:pos += 1
+    endwhile
+    return {'lines': l:out}
 endfunction
 
 " Strip everything before the first diff-structure line and drop pure
 " prose / markdown fences, returning a cleaner copy of the diff. Used as
-" a recovery step when patch(1) reports "Only garbage was found".
+" a recovery step before parsing.
 function! LLMAgent_StripDiffProse(lines)
     let l:i = 0
     let l:start = -1
@@ -2262,161 +2295,6 @@ function! LLMAgent_StripDiffProse(lines)
     return l:tail
 endfunction
 
-" Rebuild a headerless unified diff into canonical form by matching its
-" old side (context + removed lines) against the current file.
-"
-" Some LLMs emit diffs that omit BOTH the "--- a/x" / "+++ b/x" file
-" headers AND the line numbers in the "@@" header:
-"     @@
-"      echo "x"
-"     -old
-"     +new
-" patch(1) rejects this with "Only garbage was found",
-" yet the body content matches the file. Reconstruction:
-"   1. require the first hunk header to be a bare "@@" (no -N +M numbers)
-"      and the diff to have no ---/+++ file headers
-"   2. gather the old-side sequence exactly as the file should contain it
-"   3. locate it in the current file (must match once)
-"   4. return lines with proper ---/+++ and "@@ -N,M +N,M @@" headers
-" Returns a List (rebuilt diff lines) or '' if reconstruction is not
-" possible / ambiguous.
-function! LLMAgent_RebuildHeaderlessDiff(lines, original)
-    " Find the first hunk-header line.
-    let l:hunk_idx = -1
-    let l:i = 0
-    while l:i < len(a:lines)
-        if a:lines[l:i] =~# '^@@\+'
-            let l:hunk_idx = l:i
-            break
-        endif
-        let l:i += 1
-    endwhile
-    if l:hunk_idx < 0
-        return ''
-    endif
-    " The diff must be headerless: no ---/+++ pair anywhere.
-    for l:line in a:lines
-        if l:line =~# '^---\s' || l:line =~# '^+++\s' || l:line =~# '^diff \-\-git' || l:line =~# '^index\s'
-            return ''
-        endif
-    endfor
-    " The hunk header must carry no line numbers: "@@", "@@ @@",
-    " "@@ fHelp()", etc. — but NOT "@@ -1,9 +1,10 @@" (already complete).
-    if a:lines[l:hunk_idx] =~# '@@ \+\-\d\+\(,\d\+\)\? +\d\+\(,\d\+\)\?'
-        return ''
-    endif
-    " Gather the body (everything after the hunk headers). The header may
-    " be a bare "@@" or repeat as "@@ ... @@" — skip all leading @-only lines.
-    let l:body = []
-    let l:j = l:hunk_idx + 1
-    while l:j < len(a:lines)
-        if a:lines[l:j] =~# '^@@\+$'
-            let l:j += 1
-            continue
-        endif
-        call add(l:body, a:lines[l:j])
-        let l:j += 1
-    endwhile
-    if empty(l:body)
-        return ''
-    endif
-    " Parse the old side: context lines (space), removed lines (-), and
-    " any line that does not start with "+" (a headerless diff may drop the
-    " leading space on context lines too). The old side IS the file content.
-    " Track the new-side length independently: context stays, '+' adds,
-    " '-' is removed.
-    let l:old_seq = []
-    let l:new_cnt = 0
-    for l:line in l:body
-        if l:line =~# '^+'
-            " added line: new side only
-            let l:new_cnt += 1
-        elseif l:line =~# '^ '
-            " context line: both sides
-            call add(l:old_seq, strpart(l:line, 1))
-            let l:new_cnt += 1
-        elseif l:line =~# '^-' && l:line !=# '---'
-            " removed line: old side only
-            call add(l:old_seq, strpart(l:line, 1))
-        else
-            " bare context line (no space prefix): both sides
-            call add(l:old_seq, l:line)
-            let l:new_cnt += 1
-        endif
-    endfor
-    " Drop a trailing empty element if the body ended with a blank line.
-    while !empty(l:old_seq) && l:old_seq[-1] ==# ''
-        call remove(l:old_seq, -1)
-    endwhile
-    if empty(l:old_seq)
-        return ''
-    endif
-    let l:n_old = len(l:old_seq)
-    " Locate old_seq exactly once in the original file.
-    let l:match_start = -1
-    let l:match_count = 0
-    let l:i2 = 0
-    while l:i2 <= len(a:original) - l:n_old
-        let l:match = 1
-        let l:k = 0
-        while l:k < l:n_old
-            if a:original[l:i2 + l:k] !=# l:old_seq[l:k]
-                let l:match = 0
-                break
-            endif
-            let l:k += 1
-        endwhile
-        if l:match
-            let l:match_start = l:i2
-            let l:match_count += 1
-        endif
-        let l:i2 += 1
-    endwhile
-    if l:match_count != 1
-        " Ambiguous or not found — do not guess.
-        return ''
-    endif
-    let l:n_new = l:new_cnt
-    " Build the reconstructed NEW file content directly: replace the matched
-    " old-side span with the new side (context + added lines). Doing this by
-    " content avoids patch(1)'s fragile hunk-anchoring (a hunk that ends at
-    " the very end of the file can be rejected even when the lines match).
-    let l:new_seq = []
-    for l:line in l:body
-        if l:line =~# '^+'
-            call add(l:new_seq, strpart(l:line, 1))
-        elseif l:line =~# '^ '
-            call add(l:new_seq, strpart(l:line, 1))
-        elseif l:line =~# '^-' && l:line !=# '---'
-            " removed line: not on the new side
-        else
-            " bare context line (no space prefix)
-            call add(l:new_seq, l:line)
-        endif
-    endfor
-    while !empty(l:new_seq) && l:new_seq[-1] ==# ''
-        call remove(l:new_seq, -1)
-    endwhile
-    let l:out = []
-    " Head: lines before the match.
-    let l:i3 = 0
-    while l:i3 < l:match_start
-        call add(l:out, a:original[l:i3])
-        let l:i3 += 1
-    endwhile
-    " Middle: the new side.
-    for l:line in l:new_seq
-        call add(l:out, l:line)
-    endfor
-    " Tail: lines after the match.
-    let l:i4 = l:match_start + l:n_old
-    while l:i4 < len(a:original)
-        call add(l:out, a:original[l:i4])
-        let l:i4 += 1
-    endwhile
-    return l:out
-endfunction
-
 " Save the failing diff for diagnosis. /tmp/LLMAgent_LastPatchFail.diff is
 " overwritten on every failure and is the most useful artifact when
 " "patch fails every time" — it shows exactly what the LLM sent.
@@ -2426,7 +2304,7 @@ function! LLMAgent_DebugDumpPatchDiff(path, lines, patch_err)
             \ 'LLMAgent patch failure at ' . strftime('%Y-%m-%dT%H:%M:%S'),
             \ 'target path: ' . a:path,
             \ '',
-            \ 'patch(1) said:',
+            \ 'patch error:',
             \ a:patch_err,
             \ '',
             \ 'raw diff lines (' . len(a:lines) . '):',
@@ -2516,6 +2394,7 @@ function! LLMAgent_ToolGrep(args)
     let l:results = []
     let l:match_count = 0
     let l:capped = 0
+    let l:skipped_binary = 0
     for l:file in l:files
         if !filereadable(l:file) || isdirectory(l:file)
             continue
@@ -2525,6 +2404,12 @@ function! LLMAgent_ToolGrep(args)
         catch
             continue
         endtry
+        " Binary files cannot be sent to the model (the JSON encoder rejects
+        " invalid UTF-8); skip them instead of poisoning the conversation.
+        if LLMAgent_LooksBinary(l:lines)
+            let l:skipped_binary += 1
+            continue
+        endif
         let l:line_num = 0
         for l:line in l:lines
             let l:line_num += 1
@@ -2550,13 +2435,16 @@ function! LLMAgent_ToolGrep(args)
     if l:capped
         call add(l:results, '... (truncated at 100 matches; narrow the pattern or glob to see more)')
     endif
+    if l:skipped_binary > 0
+        call add(l:results, '... (skipped ' . l:skipped_binary . ' binary file(s))')
+    endif
     if empty(l:results)
         return {'ok': 1, 'content': 'No matches for /' . l:pattern . '/ under ' . l:path . ' (glob ' . l:glob_filter . ')'}
     endif
     return {'ok': 1, 'content': 'Matches for /' . l:pattern . '/ under ' . l:path . ' (glob ' . l:glob_filter . '):' . "\n" . join(l:results, "\n")}
 endfunction
 
-function! LLMAgent_ToolListBuffers()
+function! LLMAgent_ToolListBuffers(args)
     let l:bufs = []
     for l:i in range(1, bufnr('$'))
         if !buflisted(l:i)
@@ -2574,24 +2462,25 @@ function! LLMAgent_ToolListBuffers()
     return {'ok': 1, 'content': 'Open buffers (' . len(l:bufs) . "):\n" . join(l:bufs, "\n")}
 endfunction
 
+" Dispatch table: the single source of truth mapping each tool name to the
+" handler that executes it. Names are strings so the table can sit after the
+" handlers regardless of load order. The JSON schemas live in
+" LLMAgent_GetToolDefinitions; keep the two lists in step.
+let s:llm_agent_tool_handlers = {
+    \ 'read_file':    'LLMAgent_ToolReadFile',
+    \ 'write_file':   'LLMAgent_ToolWriteFile',
+    \ 'patch':        'LLMAgent_ToolPatch',
+    \ 'ls':           'LLMAgent_ToolLs',
+    \ 'find':         'LLMAgent_ToolFind',
+    \ 'grep':         'LLMAgent_ToolGrep',
+    \ 'list_buffers': 'LLMAgent_ToolListBuffers',
+    \ }
+
 function! LLMAgent_ExecuteTool(name, args)
-    if a:name == 'read_file'
-        return LLMAgent_ToolReadFile(a:args)
-    elseif a:name == 'write_file'
-        return LLMAgent_ToolWriteFile(a:args)
-    elseif a:name == 'patch'
-        return LLMAgent_ToolPatch(a:args)
-    elseif a:name == 'ls'
-        return LLMAgent_ToolLs(a:args)
-    elseif a:name == 'find'
-        return LLMAgent_ToolFind(a:args)
-    elseif a:name == 'grep'
-        return LLMAgent_ToolGrep(a:args)
-    elseif a:name == 'list_buffers'
-        return LLMAgent_ToolListBuffers()
-    else
-        return {'ok': 0, 'error': 'Unknown tool name: "' . a:name . '". Available: read_file, write_file, patch, ls, find, grep, list_buffers.'}
+    if !has_key(s:llm_agent_tool_handlers, a:name)
+        return {'ok': 0, 'error': 'Unknown tool name: "' . a:name . '". Available: ' . join(sort(keys(s:llm_agent_tool_handlers)), ', ') . '.'}
     endif
+    return call(s:llm_agent_tool_handlers[a:name], [a:args])
 endfunction
 
 " Decode one tool call's arguments. OpenAI sends 'arguments' as a JSON
@@ -2648,18 +2537,20 @@ endfunction
 " On success: returns the content. On failure: prefixes the error with a
 " clear tag and a hint so the LLM can self-correct.
 function! LLMAgent_FormatToolResult(tool_name, result)
+    " Everything returned here is appended to the conversation and later
+    " JSON-encoded, so strip bytes the encoder cannot represent.
     if !has_key(a:result, 'ok')
         " Backwards compat: old tools returned {content, error} only.
         if has_key(a:result, 'error')
-            return '[TOOL_ERROR: ' . a:tool_name . '] ' . LLMAgent_ToString(a:result['error'])
+            return '[TOOL_ERROR: ' . a:tool_name . '] ' . LLMAgent_SanitizeText(LLMAgent_ToString(a:result['error']))
         endif
-        return get(a:result, 'content', '')
+        return LLMAgent_SanitizeText(get(a:result, 'content', ''))
     endif
     if a:result['ok']
-        return get(a:result, 'content', '')
+        return LLMAgent_SanitizeText(get(a:result, 'content', ''))
     endif
     let l:err = get(a:result, 'error', 'unknown error')
-    return '[TOOL_ERROR: ' . a:tool_name . '] ' . LLMAgent_ToString(l:err)
+    return '[TOOL_ERROR: ' . a:tool_name . '] ' . LLMAgent_SanitizeText(LLMAgent_ToString(l:err))
 endfunction
 
 """"""""""""""""""""""""""""""""""""""""""""""""""""""
@@ -3401,6 +3292,9 @@ endfunction
 " yields to Vim's event loop while the curl job runs; LLMAgent_HandleAPIResponse
 " resumes the loop when the response arrives.
 function! LLMAgent_NextTurn()
+    " Refresh the system message so the agent sees the file that is focused
+    " now, not the one that was focused when the conversation started.
+    let s:llm_agent_messages = LLMAgent_FreshSystemMessages(s:llm_agent_messages)
     if s:llm_agent_turn >= g:llm_agent_tool_max_rounds
         call LLMAgent_SidebarLog('max rounds reached, asking for summary...', 'System')
         call add(s:llm_agent_messages, {'role': 'user', 'content': 'You have reached the limit of tool calls. Summarize what you found and any changes you made. Do NOT call any more tools.'})
@@ -3965,13 +3859,13 @@ endfunction
 if g:llm_agent_enable_keymaps
     " Visual mode - operate on selection
     xnoremap <silent> <Leader>la :<C-u>LLMAsk<CR>
-    xnoremap <silent> <Leader>le :<C-u>LLMExplain<CR>
-    xnoremap <silent> <Leader>lg :<C-u>LLMAgent<CR>
+    xnoremap <silent> <Leader>le :<C-u>LLMAskExplain<CR>
+    xnoremap <silent> <Leader>lg :<C-u>LLMChat<CR>
 
     " Normal mode
     nnoremap <silent> <Leader>la :LLMAsk<CR>
-    nnoremap <silent> <Leader>le :LLMExplain<CR>
-    nnoremap <silent> <Leader>lg :LLMAgent<CR>
+    nnoremap <silent> <Leader>le :LLMAskExplain<CR>
+    nnoremap <silent> <Leader>lg :LLMChat<CR>
 endif
 
 " Restore the user's 'cpoptions'.
