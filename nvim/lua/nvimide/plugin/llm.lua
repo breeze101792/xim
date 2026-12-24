@@ -63,6 +63,7 @@ function get_avante()
                 --]]
                 ask = leader_key .. "aa",
                 edit = leader_key .. "ae",
+                --[[
                 refresh = leader_key .. "ar",
                 focus = leader_key .. "af",
                 stop = leader_key .. "aS",
@@ -79,6 +80,7 @@ function get_avante()
                 },
                 select_model = leader_key .. "a?", -- Select model command
                 select_history = leader_key .. "ah", -- Select history command
+                --]]
                 sidebar = {
                     close = {"q" },
                 },

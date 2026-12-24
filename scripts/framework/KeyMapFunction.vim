@@ -1,4 +1,3 @@
-
 """"    Function map
 """"""""""""""""""""""""""""""""""""""""""""""""""""""
 " Session copy/pates
@@ -109,7 +108,7 @@ if g:IDE_ENV_INS == "nvim"
     " 1. Show current diagnostics (Floating window for Error/Warning)
     nnoremap <silent>ge :lua vim.diagnostic.open_float()<CR>
     " 2. Show document symbols (Find current function/variable definitions)
-    nnoremap <silent>gs :lua vim.lsp.buf.document_symbol()<CR>
+    nnoremap <silent>gs :lua vim.lsp.buf.document_symbols()<CR>
     " 3. Search workspace symbols (Find structures or global variables in the project)
     nnoremap <silent>gw :lua vim.lsp.buf.workspace_symbol()<CR>
     " 4. Code formatting (Auto-align using clang-format)
@@ -191,7 +190,7 @@ if g:IDE_CFG_IMPL_COMPLETION == "coc"
         nnoremap <silent> rn <Plug>(coc-rename)
 
         " Toggle Inlay Hints (Parameter type hints)
-        nnoremap <leader>i :CocCommand document.toggleInlayHint<CR>
+        nnoremap <silent><leader>i :CocCommand document.toggleInlayHint<CR>
 
         " --- COC Advanced Features (Consistent with nvim version) ---
         " 1. Show current diagnostics (Floating window)
@@ -205,7 +204,7 @@ if g:IDE_CFG_IMPL_COMPLETION == "coc"
         " 5. Signature help
         nnoremap <silent>gk :call CocActionAsync('showSignatureHelp')<CR>
         " 6. Go to type definition
-        nnoremap <silent>gt <Plug>(coc-type-definition)
+        nnoremap <silent>gt :call CocActionAsync('showSignatureHelp')<CR>
     endif
 " elseif g:IDE_CFG_IMPL_COMPLETION == "ncmp"
 "     NOTE. define it on lua file.
@@ -216,7 +215,6 @@ elseif g:IDE_CFG_IMPL_COMPLETION == "supertab"
     imap <script> <Plug>SuperTabBackward <c-r>=SuperTab('p')<cr>
     imap <silent> <tab> <Plug>SuperTabForward
 endif
-
 
 " " srcexpl
 " nnoremap <silent><Leader>t :SrcExplRefresh<CR>
@@ -233,10 +231,7 @@ nmap ]c :GitGutterNextHunk<CR>
 nmap [c :GitGutterPrevHunk<CR>
 
 " tabular
-vnoremap <leader>t :Tabularize /
-
-" bookmark
-noremap mm :BookmarkToggle<CR>
+" vnoremap <leader>t :Tabularize /
 
 " CtrlP
 noremap <C-p> :CtrlP<CR>
@@ -244,14 +239,16 @@ noremap <C-p> :CtrlP<CR>
 " bufferexpl
 nnoremap <leader>b :ToggleBufExplorer<CR>
 
-" mark
+"" marks
+" bookmark
+noremap mm :BookmarkToggle<CR>
 " nmap <unique> <Leader>m <Plug>MarkSet
 nnoremap <Leader>m :HighlighterToggle<CR>
 " hlsearch work only when /[search] noh
 nnoremap <silent>* *:nohlsearch<CR>
 nnoremap <silent># #:nohlsearch<CR>
 
-"  cctree trace
+"" cctree trace
 noremap <leader>] :CCTreeTraceForward<CR>
 noremap <leader>[ :CCTreeTraceReverse<CR>
 nnoremap <silent>tf :CCTreeTraceForward<CR>
@@ -261,24 +258,24 @@ nnoremap <silent>ts :CCTreeSetup<CR>
 
 " vim easy-grep
 " map <silent> <Leader>vo <plug>EgMapGrepOptions
-map <silent> <Leader>vv <plug>EgMapGrepCurrentWord_v
-vmap <silent> <Leader>vv <plug>EgMapGrepSelection_v
-map <silent> <Leader>vV <plug>EgMapGrepCurrentWord_V
-vmap <silent> <Leader>vV <plug>EgMapGrepSelection_V
-map <silent> <Leader>va <plug>EgMapGrepCurrentWord_a
-vmap <silent> <Leader>va <plug>EgMapGrepSelection_a
-map <silent> <Leader>vA <plug>EgMapGrepCurrentWord_A
-vmap <silent> <Leader>vA <plug>EgMapGrepSelection_A
-map <silent> <Leader>vr <plug>EgMapReplaceCurrentWord_r
-vmap <silent> <Leader>vr <plug>EgMapReplaceSelection_r
-map <silent> <Leader>vR <plug>EgMapReplaceCurrentWord_R
-vmap <silent> <Leader>vR <plug>EgMapReplaceSelection_R
+" map <silent> <Leader>vv <plug>EgMapGrepCurrentWord_v
+" vmap <silent> <Leader>vv <plug>EgMapGrepSelection_v
+" map <silent> <Leader>vV <plug>EgMapGrepCurrentWord_V
+" vmap <silent> <Leader>vV <plug>EgMapGrepSelection_V
+" map <silent> <Leader>va <plug>EgMapGrepCurrentWord_a
+" vmap <silent> <Leader>va <plug>EgMapGrepSelection_a
+" map <silent> <Leader>vA <plug>EgMapGrepCurrentWord_A
+" vmap <silent> <Leader>vA <plug>EgMapGrepSelection_A
+" map <silent> <Leader>vr <plug>EgMapGrepCurrentWord_r
+" vmap <silent> <Leader>vr <plug>EgMapGrepSelection_r
+" map <silent> <Leader>vR <plug>EgMapGrepCurrentWord_R
+" vmap <silent> <Leader>vR <plug>EgMapGrepSelection_R
 
 " QuickFix can open the current line with :.cc
 
 " Ale
-nmap <silent> <Leader>ek <Plug>(ale_previous_wrap)
-nmap <silent> <Leader>ej <Plug>(ale_next_wrap)
+" nmap <silent> <Leader>ek <Plug>(ale_previous_wrap)
+" nmap <silent> <Leader>ej <Plug>(ale_next_wrap)
 
 " Avante
 " " other customize shortcut
@@ -287,8 +284,14 @@ nmap <silent> <Leader>ab :AvanteBuild<CR>
 nmap <silent> <Leader>am :AvanteModels<CR>
 nmap <silent> <Leader>an :AvanteChatNew<CR>
 
+" TaskManager
+nmap <silent> <leader>t :TaskList<CR>
+" LLM
+nmap <Leader>as :LLMChat<CR>
+xmap <silent> <Leader>as :LLMChat<CR>
+
 " Patch
-"""""""""""""""""""""""""""""""""""""""""""""""""""""
+""""""""""""""""""""""""""""""""""""""""""""""""""""""
 
 " Enable Alt Keys
 " for i in range(97,122)
