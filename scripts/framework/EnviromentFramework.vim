@@ -29,6 +29,9 @@ let g:IDE_MDOULE_CODETAGS = get(g:, 'IDE_MDOULE_CODETAGS', "y")
 "" Buffer Functions
 """"""""""""""""""""""""""""""""""""""""""""""""""""""
 function! IDE_EnvSetup_Proj()
+    if exists('*TaskManager_BeginProjectLoad')
+        call TaskManager_BeginProjectLoad(TaskManager_ProjectRoot())
+    endif
     if !empty(glob(g:IDE_ENV_PROJ_DATA_PATH."/proj.vim"))
         execute 'source '.g:IDE_ENV_PROJ_DATA_PATH."/proj.vim"
         let g:IDE_ENV_SESSION_PATH = g:IDE_ENV_PROJ_DATA_PATH."/session"

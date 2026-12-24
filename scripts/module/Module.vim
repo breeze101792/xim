@@ -44,6 +44,10 @@ if get(g:, 'IDE_MDOULE_MULTIPLECURSORS', 'n') == 'y'
     exe "source " . g:IDE_ENV_ROOT_PATH . "/scripts/module/MultipleCursors.vim"
 endif
 
+if get(g:, 'IDE_MDOULE_TASKMANAGER', 'n') == 'y'
+    exe "source " . g:IDE_ENV_ROOT_PATH . "/scripts/module/TaskManager.vim"
+endif
+
 " Module Testing Zoon
 " ===========================================
 " it's for testing.

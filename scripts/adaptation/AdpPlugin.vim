@@ -3,6 +3,7 @@
 " enable module current didn't have plugin support.
 let g:IDE_MDOULE_TABGROUP       = 'y'
 let g:IDE_MDOULE_PROJECTMANAGER = 'y'
+let g:IDE_MDOULE_TASKMANAGER    = 'y'
 
 " default disable whil we have plugin alternative
 let g:IDE_MDOULE_STATUSLINE     = 'n'

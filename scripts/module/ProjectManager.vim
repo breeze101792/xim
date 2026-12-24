@@ -130,6 +130,10 @@ function! ProjectManagerReload()
     let l:project_config_dir = l:project_root . '/' . g:projectmanager_project_folder_name
     let l:project_config_file = l:project_config_dir . '/' . g:projectmanager_project_config_name
 
+    if exists('*TaskManager_BeginProjectLoad')
+        call TaskManager_BeginProjectLoad(TaskManager_ProjectRoot())
+    endif
+
     if !filereadable(l:project_config_file)
         echo "Project config file does not exist or is not readable: " . l:project_config_file
         return
