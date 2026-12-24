@@ -122,8 +122,12 @@ let g:llm_agent_acp_cmd          = get(g:, 'llm_agent_acp_cmd', 'opencode acp')
 " Debug mode. When enabled, every API request and response is appended to
 " g:llm_agent_debug_file as JSON, one event per line. You can then share
 " the log to debug why the LLM is misbehaving. Default off (no log file).
-let g:llm_agent_debug              = get(g:, 'llm_agent_debug', 0)
+let g:llm_agent_debug             = get(g:, 'llm_agent_debug', 0)
 let g:llm_agent_debug_file        = get(g:, 'llm_agent_debug_file', '/tmp/LLMAgent_Debug.log')
+" History compaction: tool results from rounds older than this many assistant
+" tool rounds are replaced by a one-line stub before the next request, so a
+" long session does not re-send every earlier read_file result on every round.
+let g:llm_agent_history_keep_rounds = get(g:, 'llm_agent_history_keep_rounds', 4)
 
 function! LLMAgent_GetSidebarWidth()
     return max([40, float2nr(&columns * 0.3)])
@@ -235,6 +239,13 @@ endfunction
 " check this to enforce "read before modify".
 let s:llm_agent_read_files = {}
 
+" Cap on the numbered text one read_file call returns, in characters.
+let s:llm_agent_read_max_chars = 50000
+
+" Only tool results longer than this are stubbed by LLMAgent_CompactHistory;
+" short results are cheap and may still carry useful facts.
+let s:llm_agent_compact_min_chars = 200
+
 " ACP (Agent Client Protocol) state
 " s:acp_job_id is a job handle: nvim channel id (number) or Vim Job object;
 " v:null when idle. Never compare it with numbers — use LLMAgent_ACPOpen().
@@ -313,13 +324,13 @@ let s:llm_spinner_msg = ''
 """"""""""""""""""""""""""""""""""""""""""""""""""""""
 
 function! LLMAgent_GetToolDefinitions()
-    let l:read_params = {'type': 'object', 'properties': {'path': {'type': 'string', 'description': 'Path to the file. Absolute, ~/-relative, or relative to the working buffer.'}, 'start_line': {'type': 'integer', 'description': 'Optional: 1-based start line.'}, 'end_line': {'type': 'integer', 'description': 'Optional: 1-based inclusive end line. Omit for the whole file.'}}, 'required': ['path']}
-    let l:read = {'type': 'function', 'function': {'name': 'read_file', 'description': 'Read file contents. By default returns the whole file with every line numbered (e.g. "  42| code"). For large files, pass start_line and end_line. Output is truncated past 50K characters.', 'parameters': l:read_params}}
+    let l:read_params = {'type': 'object', 'properties': {'path': {'type': 'string', 'description': 'Path to the file. Absolute, ~/-relative, git-root-relative (e.g. scripts/module/LLMAgent.vim), or a bare name next to the working buffer.'}, 'start_line': {'type': 'integer', 'description': 'Optional: 1-based start line.'}, 'end_line': {'type': 'integer', 'description': 'Optional: 1-based inclusive end line. Omit for the whole file.'}}, 'required': ['path']}
+    let l:read = {'type': 'function', 'function': {'name': 'read_file', 'description': 'Read file contents with every line numbered (e.g. "  42| code"). Pass start_line and end_line to read only the lines you need; a full read of a large file is truncated past 50K characters. Returns any pending queued changes for the file, not just what is on disk.', 'parameters': l:read_params}}
 
     let l:write_params = {'type': 'object', 'properties': {'path': {'type': 'string', 'description': 'Path to the file. Same rules as read_file.'}, 'content': {'type': 'string', 'description': 'The COMPLETE new file content. Use real newlines in the JSON value; literal \n is also accepted and will be decoded.'}}, 'required': ['path', 'content']}
     let l:write = {'type': 'function', 'function': {'name': 'write_file', 'description': 'Create or fully rewrite a file. Use for new files, large/structural changes, or when more than ~10 lines change. REPLACES the entire file with the content you send. The write is QUEUED — the file is NOT modified until the user approves the change in the sidebar. Returns the resolved path and a byte/line count.', 'parameters': l:write_params}}
 
-    let l:ls_params = {'type': 'object', 'properties': {'path': {'type': 'string', 'description': 'Directory to list. Defaults to the project root. Relative paths are resolved against the working buffer.'}}, 'required': []}
+    let l:ls_params = {'type': 'object', 'properties': {'path': {'type': 'string', 'description': 'Directory to list. Defaults to the project root. Relative paths use the same rules as read_file.'}}, 'required': []}
     let l:ls = {'type': 'function', 'function': {'name': 'ls', 'description': 'List a directory. Entries ending in "/" are subdirectories. Returns at most a few hundred entries.', 'parameters': l:ls_params}}
 
     let l:find_params = {'type': 'object', 'properties': {'pattern': {'type': 'string', 'description': 'Glob pattern relative to the project root, e.g. "**/*.py", "src/**/*.go", "scripts/module/*"'}}, 'required': ['pattern']}
@@ -329,7 +340,7 @@ function! LLMAgent_GetToolDefinitions()
     let l:grep = {'type': 'function', 'function': {'name': 'grep', 'description': 'Grep a Vim regex inside files. Returns file:line:content triples. Stops after 100 matches.', 'parameters': l:grep_params}}
 
     let l:patch_params = {'type': 'object', 'properties': {'path': {'type': 'string', 'description': 'Path to the file to patch.'}, 'diff': {'type': 'string', 'description': 'A unified diff in diff -u format with @@ ... @@ context markers. Real newlines are required.'}}, 'required': ['path', 'diff']}
-    let l:patch = {'type': 'function', 'function': {'name': 'patch', 'description': 'Apply a unified diff to an existing file. Default choice for small-to-medium edits (up to ~10 lines or a few hunks). Hunks are located by their context/removed lines, so stale line numbers, wrong counts in the @@ header, headerless @@, CRLF and BOM are tolerated. If a hunk context does not match the file, the tool fails; fall back to write_file with the FULL new file content.', 'parameters': l:patch_params}}
+    let l:patch = {'type': 'function', 'function': {'name': 'patch', 'description': 'Apply a unified diff to an existing file. Default choice for small-to-medium edits. Put EVERY hunk for a file in ONE patch call — do not send one tool call per change. Hunks are located by their context/removed lines, so stale line numbers, wrong counts in the @@ header, headerless @@, CRLF and BOM are tolerated. The patch composes on any earlier queued change to the same file. If a hunk context does not match, the tool fails; fall back to write_file with the FULL new file content.', 'parameters': l:patch_params}}
 
     let l:list_buffers_params = {'type': 'object', 'properties': {}, 'required': []}
     let l:list_buffers = {'type': 'function', 'function': {'name': 'list_buffers', 'description': 'List all open Vim buffers by number and name.', 'parameters': l:list_buffers_params}}
@@ -566,16 +577,51 @@ function! LLMAgent_ValidateFileSyntax(path, content)
     return ''
 endfunction
 
+" Latest pending (queued, not yet approved) content for a:path, or v:null when
+" the path has no queued write. Writes to one path are coalesced, so the last
+" entry holds the current pending state.
+function! LLMAgent_PendingContent(path)
+    for l:entry in s:llm_agent_write_list
+        if l:entry['path'] ==# a:path
+            return l:entry['content']
+        endif
+    endfor
+    return v:null
+endfunction
+
+" Lines of a:path as the model sees them: the pending queued content when one
+" exists, otherwise the file on disk. A second edit in the same turn composes
+" on the earlier queued write instead of the stale disk copy.
+function! LLMAgent_CurrentLines(path)
+    let l:pending = LLMAgent_PendingContent(a:path)
+    if type(l:pending) == type('')
+        return split(l:pending, "\n")
+    endif
+    return readfile(a:path)
+endfunction
+
 " Queue a write for the user's approval, after syntax-validating the
 " content. Returns '' on success (and adds the entry to
 " s:llm_agent_write_list). On failure returns an error message; the
-" entry is NOT added.
+" entry is NOT added. A second write to the same path replaces the earlier
+" pending entry: both carry full file content, so applying them in order
+" would let the second overwrite the first.
 function! LLMAgent_QueueWrite(path, content)
     let l:syntax_err = LLMAgent_ValidateFileSyntax(a:path, a:content)
     if !empty(l:syntax_err)
         return 'syntax check failed for ' . a:path . ': ' . l:syntax_err . '  The file was NOT queued. Fix the syntax and call write_file again.'
     endif
-    call add(s:llm_agent_write_list, {'path': a:path, 'content': a:content})
+    let l:queued = 0
+    for l:entry in s:llm_agent_write_list
+        if l:entry['path'] ==# a:path
+            let l:entry['content'] = a:content
+            let l:queued = 1
+            break
+        endif
+    endfor
+    if !l:queued
+        call add(s:llm_agent_write_list, {'path': a:path, 'content': a:content})
+    endif
     " A successful write means the LLM gave up on patch for this file.
     if has_key(s:llm_agent_patch_fails, a:path)
         call remove(s:llm_agent_patch_fails, a:path)
@@ -616,37 +662,72 @@ function! LLMAgent_DecodeEscapes(s)
     return l:out
 endfunction
 
-" Resolve a path the LLM gives us against the working buffer's directory
-" (or cwd if no working buffer is set). The LLM often sends relative paths
-" like "scripts/module/foo.py" while editing a file at "src/main.go" — we
-" want to interpret those against the directory of the file the user is
-" editing, which is the same place the LLM sees in its system prompt.
-" A path that resolves above the project root is returned unchanged but the
-" caller is expected to reject it (security check).
+" Directory the tools resolve relative paths against:
+"   1. The working buffer's directory, if pinned and on disk.
+"   2. The current buffer's directory.
+"   3. The cwd.
+function! LLMAgent_WorkingDir()
+    if exists('s:llm_agent_working_buf') && bufexists(s:llm_agent_working_buf)
+        let l:base = fnamemodify(bufname(s:llm_agent_working_buf), ':p:h')
+        if !empty(l:base) && isdirectory(l:base)
+            return l:base
+        endif
+    endif
+    let l:base = expand('%:p:h')
+    if !empty(l:base) && isdirectory(l:base)
+        return l:base
+    endif
+    return getcwd()
+endfunction
+
+" Git toplevel of the working directory, or '' when not in a repository.
+function! LLMAgent_ProjectRoot()
+    let l:root = system('git -C ' . shellescape(LLMAgent_WorkingDir()) . ' rev-parse --show-toplevel 2>/dev/null')
+    let l:root = substitute(l:root, '\n\+$', '', '')
+    if v:shell_error != 0 || empty(l:root)
+        return ''
+    endif
+    return l:root
+endfunction
+
+" Resolve a path the LLM gives us. Absolute paths and ~/-paths are returned
+" as-is. For a relative path, a path with a directory component (e.g.
+" "scripts/module/foo.vim") is tried against the git root first — the system
+" prompt names files git-root-relative — while a bare name is tried next to
+" the working buffer first. The remaining base dirs and the cwd follow; the
+" first candidate that exists wins, and the first base dir is used for a file
+" that does not exist yet. A path that resolves above the project root is
+" returned unchanged but the caller is expected to reject it (security check).
 function! LLMAgent_ResolveToolPath(raw_path)
     if empty(a:raw_path)
         return ''
     endif
-    " Absolute paths (or home-relative ~/) are returned as-is after simplify.
-    " Vim has no isabs(); compare fnamemodify before/after :p to detect.
-    if a:raw_path =~ '^[~/]' || fnamemodify(a:raw_path, ':p') ==# fnamemodify(a:raw_path, ':.')
+    if a:raw_path[0] ==# '/'
         return simplify(a:raw_path)
     endif
-    " Decide the base directory:
-    "   1. The working buffer's directory, if pinned and on disk.
-    "   2. The current buffer's directory.
-    "   3. The cwd.
-    let l:base = ''
-    if exists('s:llm_agent_working_buf') && bufexists(s:llm_agent_working_buf)
-        let l:base = fnamemodify(bufname(s:llm_agent_working_buf), ':p:h')
+    if a:raw_path[0] ==# '~'
+        return simplify(fnamemodify(a:raw_path, ':p'))
     endif
-    if empty(l:base) || !isdirectory(l:base)
-        let l:base = expand('%:p:h')
+    let l:dirs = [LLMAgent_WorkingDir(), LLMAgent_ProjectRoot(), getcwd()]
+    if stridx(a:raw_path, '/') >= 0
+        let l:dirs = [LLMAgent_ProjectRoot(), LLMAgent_WorkingDir(), getcwd()]
     endif
-    if empty(l:base) || !isdirectory(l:base)
-        let l:base = getcwd()
-    endif
-    return simplify(l:base . '/' . a:raw_path)
+    let l:candidates = []
+    for l:dir in l:dirs
+        if empty(l:dir)
+            continue
+        endif
+        let l:candidate = simplify(l:dir . '/' . a:raw_path)
+        if index(l:candidates, l:candidate) < 0
+            call add(l:candidates, l:candidate)
+        endif
+    endfor
+    for l:candidate in l:candidates
+        if filereadable(l:candidate) || isdirectory(l:candidate)
+            return l:candidate
+        endif
+    endfor
+    return l:candidates[0]
 endfunction
 
 " True if a:path (already absolute and simplified) lives above the
@@ -900,14 +981,15 @@ function! LLMAgent_GetAgentSystemPrompt()
         let l:prompt .= l:warn
     endif
     let l:rules = "\n\nWORKFLOW (follow this order):"
-    let l:rules .= "\n1. If you have NOT yet called read_file on the target file in this conversation, do that first. You cannot patch or rewrite a file you have not read."
-    let l:rules .= "\n2. Prefer patch for small-to-medium edits (up to ~10 lines or a few hunks). It sends only the changed lines, is cheap, and locates each hunk by its context/removed lines, so stale line numbers, wrong counts, headerless @@, CRLF and BOM are tolerated. Before calling patch, you must have just read the file so you know the exact current line content."
-    let l:rules .= "\n3. Use write_file for LARGE or STRUCTURAL changes: new files, rewriting most of a file, refactor / restructure / reformat, or when more than ~10 lines change. write_file REPLACES the entire file with what you send — never send only the changed lines (that destroys the rest). Always send every line of the new file, including unchanged ones."
-    let l:rules .= "\n4. If patch fails once, call read_file again to refresh, then call write_file with the full file. Do NOT retry patch with a guess."
-    let l:rules .= "\n5. To find files, use find with a glob (e.g. '**/*.py'). To search, use grep with a regex. To list a directory, use ls."
-    let l:rules .= "\n6. Never put code in your text response — always modify files via tools."
-    let l:rules .= "\n7. After tools finish, give a short text summary (1-3 sentences). Do not include code blocks."
-    let l:rules .= "\n8. Stop calling tools as soon as the task is done. Do not call tools just to confirm what you already know."
+    let l:rules .= "\n1. Before patch or write_file, call read_file on the target file in this conversation (skip it only if you already read it and the file has not changed). You cannot patch or rewrite a file you have not read."
+    let l:rules .= "\n2. Read only what you need: pass start_line and end_line around the edit. A full read of a large file is truncated and wastes a round."
+    let l:rules .= "\n3. Prefer patch for small-to-medium edits. Put EVERY hunk for a file in ONE patch call — do not send one tool call per change. Hunks are located by their context/removed lines, so stale line numbers, wrong counts, headerless @@, CRLF and BOM are tolerated. A patch composes on any earlier queued change to the same file."
+    let l:rules .= "\n4. Use write_file for LARGE or STRUCTURAL changes: new files, rewriting most of a file, refactor / restructure / reformat, or when more than ~10 lines change. write_file REPLACES the entire file with what you send — never send only the changed lines (that destroys the rest). Always send every line of the new file, including unchanged ones."
+    let l:rules .= "\n5. A successful patch or write_file is QUEUED for the user's approval and is already recorded. Do NOT re-read the file or call any tool to verify it; finish with a short 1-3 sentence text summary instead. Do not include code blocks."
+    let l:rules .= "\n6. If patch fails once, call read_file on the changed lines, then call write_file with the full file. Do NOT retry patch with a guess."
+    let l:rules .= "\n7. To find files, use find with a glob (e.g. '**/*.py'). To search, use grep with a regex. To list a directory, use ls."
+    let l:rules .= "\n8. Never put code in your text response — always modify files via tools."
+    let l:rules .= "\n9. Stop calling tools as soon as the task is done. Do not call tools just to confirm what you already know."
     let l:rules .= "\n\nRESPONSE FORMATTING RULES:"
     let l:rules .= "\n- Sidebar is narrow. Use short sentences, blank lines between them, and simple ## or - markdown only."
     let l:rules .= "\n- Do NOT use markdown tables (the sidebar renders them poorly). Use bullet lists instead."
@@ -937,6 +1019,116 @@ function! LLMAgent_FreshSystemMessages(messages)
         call insert(l:msgs, l:sys)
     endif
     return l:msgs
+endfunction
+
+" Shrink old tool results before the next request. Tool results are the bulk
+" of the history: every read_file of a large file stays in the conversation
+" and is re-sent on every round. Two rules, each replacing a stale result
+" with a one-line stub:
+"   1. Results from assistant tool rounds older than
+"      g:llm_agent_history_keep_rounds (at least one round is always kept).
+"   2. A full-file read_file result superseded by a later full-file read of
+"      the same path that did not fail. A partial-range read never supersedes
+"      an earlier read, since it does not carry the earlier content.
+" When a read_file result is stubbed and no other read of that path remains
+" in the history, the read-before-modify allowance for the path is revoked so
+" the model has to read it again before editing.
+" Returns a new list; the input list is not modified.
+function! LLMAgent_CompactHistory(messages)
+    if empty(a:messages)
+        return a:messages
+    endif
+    " Map each tool_call id to the tool's name, path, round and whether it is
+    " a full-file read_file (no start_line/end_line).
+    let l:calls = {}
+    let l:round = 0
+    for l:msg in a:messages
+        if get(l:msg, 'role', '') !=# 'assistant'
+            continue
+        endif
+        let l:tool_calls = get(l:msg, 'tool_calls', [])
+        if empty(l:tool_calls)
+            continue
+        endif
+        let l:round += 1
+        for l:call in l:tool_calls
+            let l:fn = get(l:call, 'function', {})
+            let l:name = get(l:fn, 'name', '')
+            let l:path = ''
+            let l:full = 0
+            if l:name ==# 'read_file'
+                let l:parsed = LLMAgent_ParseToolArgs(get(l:fn, 'arguments', ''))
+                let l:args = get(l:parsed, 'args', {})
+                let l:path = get(l:args, 'path', '')
+                let l:full = get(l:args, 'start_line', 0) <= 0 && get(l:args, 'end_line', 0) <= 0
+            endif
+            let l:calls[get(l:call, 'id', '')] = {
+                        \ 'name': l:name,
+                        \ 'path': l:path,
+                        \ 'full': l:full,
+                        \ 'round': l:round,
+                        \ }
+        endfor
+    endfor
+    " Index of the last successful full-file read_file result per path.
+    let l:last_full_read = {}
+    let l:i = 0
+    for l:msg in a:messages
+        if get(l:msg, 'role', '') ==# 'tool'
+            let l:info = get(l:calls, get(l:msg, 'tool_call_id', ''), {})
+            if get(l:info, 'name', '') ==# 'read_file' && get(l:info, 'full', 0)
+                        \ && stridx(get(l:msg, 'content', ''), '[TOOL_ERROR') != 0
+                let l:last_full_read[get(l:info, 'path', '')] = l:i
+            endif
+        endif
+        let l:i += 1
+    endfor
+    let l:cutoff = l:round - max([1, g:llm_agent_history_keep_rounds])
+    let l:out = []
+    let l:kept_reads = {}
+    let l:stubbed_reads = {}
+    let l:i = 0
+    for l:msg in a:messages
+        if get(l:msg, 'role', '') !=# 'tool'
+            call add(l:out, l:msg)
+            let l:i += 1
+            continue
+        endif
+        " Unknown tool_call ids are never treated as old.
+        let l:info = get(l:calls, get(l:msg, 'tool_call_id', ''), {})
+        let l:name = get(l:info, 'name', '')
+        let l:path = get(l:info, 'path', '')
+        let l:old = get(l:info, 'round', l:round + 1) <= l:cutoff
+        let l:content = get(l:msg, 'content', '')
+        let l:superseded = l:name ==# 'read_file' && get(l:info, 'full', 0)
+                    \ && stridx(l:content, '[TOOL_ERROR') != 0
+                    \ && get(l:last_full_read, l:path, -1) != l:i
+        if (l:old || l:superseded) && len(l:content) > s:llm_agent_compact_min_chars
+            let l:copy = copy(l:msg)
+            if l:old
+                let l:copy['content'] = '[earlier tool result omitted: ' . l:name
+                            \ . (empty(l:path) ? '' : ' ' . l:path) . ']'
+            else
+                let l:copy['content'] = '[superseded by a newer read_file of ' . l:path . ']'
+            endif
+            call add(l:out, l:copy)
+            if l:name ==# 'read_file'
+                let l:stubbed_reads[l:path] = 1
+            endif
+        else
+            call add(l:out, l:msg)
+            if l:name ==# 'read_file'
+                let l:kept_reads[l:path] = 1
+            endif
+        endif
+        let l:i += 1
+    endfor
+    for l:path in keys(l:stubbed_reads)
+        if !has_key(l:kept_reads, l:path) && has_key(s:llm_agent_read_files, l:path)
+            call remove(s:llm_agent_read_files, l:path)
+        endif
+    endfor
+    return l:out
 endfunction
 
 """"""""""""""""""""""""""""""""""""""""""""""""""""""
@@ -1885,10 +2077,11 @@ function! LLMAgent_ToolReadFile(args)
     if LLMAgent_IsOutsideProject(l:path)
         return {'ok': 0, 'error': 'read_file: refused to read outside project (' . l:path . ')'}
     endif
-    if !filereadable(l:path)
+    let l:pending = LLMAgent_PendingContent(l:path)
+    if type(l:pending) != type('') && !filereadable(l:path)
         return {'ok': 0, 'error': 'read_file: file not found (' . l:path . '). Use find or ls to locate it first.'}
     endif
-    let l:lines = readfile(l:path)
+    let l:lines = LLMAgent_CurrentLines(l:path)
     if LLMAgent_LooksBinary(l:lines)
         return {'ok': 0, 'error': 'read_file: ' . l:path . ' looks like a binary file, so it cannot be sent to the model. Use grep or find to locate text, or run a shell command to inspect it.'}
     endif
@@ -1912,14 +2105,38 @@ function! LLMAgent_ToolReadFile(args)
     endif
     " Number every line so the LLM can refer to specific lines.
     let l:numbered = []
-    let l:n = (l:start > 0) ? l:start : 1
+    let l:first = (l:start > 0) ? l:start : 1
+    let l:n = l:first
     for l:line in l:lines
         call add(l:numbered, printf('%4d| %s', l:n, l:line))
         let l:n += 1
     endfor
-    let l:content = l:header . "\n" . join(l:numbered, "\n")
-    if len(l:content) > 50000
-        let l:content = strpart(l:content, 0, 50000) . "\n... (truncated, call read_file with start_line/end_line to see more)"
+    " Keep whole numbered lines under the cap and tell the model where the
+    " cut fell (and the start_line to continue from), so it can jump straight
+    " to the rest instead of guessing a range.
+    let l:shown = []
+    let l:size = len(l:header) + 1
+    let l:cut_short = 0
+    for l:row in l:numbered
+        if l:size + len(l:row) + 1 > s:llm_agent_read_max_chars
+            if empty(l:shown)
+                " The first line alone exceeds the cap: cut it by characters
+                " so one huge line cannot blow past the cap.
+                let l:room = max([1, s:llm_agent_read_max_chars - l:size - 1])
+                let l:cut = strcharpart(l:row, 0, l:room)
+                call add(l:shown, l:cut)
+                let l:size += len(l:cut) + 1
+                let l:cut_short = 1
+            endif
+            break
+        endif
+        call add(l:shown, l:row)
+        let l:size += len(l:row) + 1
+    endfor
+    let l:content = l:header . "\n" . join(l:shown, "\n")
+    if l:cut_short || len(l:shown) < len(l:numbered)
+        let l:last = l:first + len(l:shown) - 1
+        let l:content .= "\n... (truncated at line " . l:last . ' of ' . l:total . '; call read_file with start_line=' . (l:last + 1) . ' to read the rest)'
     endif
     " Mark this file as read so write_file / patch can verify the LLM
     " actually read it before modifying.
@@ -1975,7 +2192,12 @@ function! LLMAgent_ToolWriteFile(args)
     " Refuse content that is suspiciously shorter than the existing file.
     " This catches the "LLM sent only the changed lines" case which would
     " otherwise destroy the rest of the file. Bypass via write_file_force.
-    let l:existing = filereadable(l:path) ? readfile(l:path) : []
+    let l:pending = LLMAgent_PendingContent(l:path)
+    if type(l:pending) == type('')
+        let l:existing = split(l:pending, "\n")
+    else
+        let l:existing = filereadable(l:path) ? readfile(l:path) : []
+    endif
     if !empty(l:existing) && !get(a:args, 'write_file_force', 0)
         let l:new_lines = len(split(l:content, "\n", 1))
         let l:old_lines = len(l:existing)
@@ -2012,7 +2234,7 @@ function! LLMAgent_ToolPatch(args)
     if stridx(l:diff, "\n") < 0
         let l:diff = LLMAgent_DecodeEscapes(l:diff)
     endif
-    if !filereadable(l:path)
+    if type(LLMAgent_PendingContent(l:path)) != type('') && !filereadable(l:path)
         return {'ok': 0, 'error': 'patch: file not found (' . l:path . '). If the file is new, use write_file instead.'}
     endif
     " Refuse to patch a file the LLM has not read this session: a guessed
@@ -2034,7 +2256,7 @@ function! LLMAgent_ToolPatch(args)
         return {'ok': 0, 'error': 'patch: empty diff. If you only need to rewrite the file, use write_file.'}
     endif
     let l:lines = LLMAgent_StripDiffProse(l:lines)
-    let l:original = readfile(l:path)
+    let l:original = LLMAgent_CurrentLines(l:path)
     let l:parsed = LLMAgent_ParseDiffHunks(l:lines)
     if has_key(l:parsed, 'error')
         call LLMAgent_RecordPatchFail(l:path, l:diff)
@@ -3295,6 +3517,7 @@ function! LLMAgent_NextTurn()
     " Refresh the system message so the agent sees the file that is focused
     " now, not the one that was focused when the conversation started.
     let s:llm_agent_messages = LLMAgent_FreshSystemMessages(s:llm_agent_messages)
+    let s:llm_agent_messages = LLMAgent_CompactHistory(s:llm_agent_messages)
     if s:llm_agent_turn >= g:llm_agent_tool_max_rounds
         call LLMAgent_SidebarLog('max rounds reached, asking for summary...', 'System')
         call add(s:llm_agent_messages, {'role': 'user', 'content': 'You have reached the limit of tool calls. Summarize what you found and any changes you made. Do NOT call any more tools.'})
@@ -3429,6 +3652,7 @@ function! LLMAgent_HandleFinalResponse(data)
 endfunction
 
 function! LLMAgent_ApplyWrites(write_list)
+    let l:written = {}
     for l:entry in a:write_list
         let l:dir = fnamemodify(l:entry['path'], ':h')
         if !empty(l:dir) && !isdirectory(l:dir)
@@ -3436,8 +3660,22 @@ function! LLMAgent_ApplyWrites(write_list)
         endif
         let l:lines = split(l:entry['content'], '\n')
         call writefile(l:lines, l:entry['path'])
+        let l:written[l:entry['path']] = 1
+        " The file changed after the model's last read: revoke the read-first
+        " allowance so a stale patch is refused until the model re-reads it.
+        if has_key(s:llm_agent_read_files, l:entry['path'])
+            call remove(s:llm_agent_read_files, l:entry['path'])
+        endif
         echo 'LLMAgent: wrote ' . l:entry['path'] . ' (' . len(l:entry['content']) . ' bytes)'
     endfor
+    " Written paths are no longer pending.
+    let l:remaining = []
+    for l:entry in s:llm_agent_write_list
+        if !has_key(l:written, l:entry['path'])
+            call add(l:remaining, l:entry)
+        endif
+    endfor
+    let s:llm_agent_write_list = l:remaining
     call LLMAgent_ReloadWrittenBuffers(a:write_list)
 endfunction
 

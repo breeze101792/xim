@@ -1350,6 +1350,7 @@ function! s:Test_ToolReadFile_truncates_huge_file() abort
     call s:AssertEq(l:r['ok'], 1, 'huge read still ok')
     call s:Assert(len(l:r['content']) <= 51000, 'content bounded near 50K, got ' . len(l:r['content']))
     call s:Assert(stridx(l:r['content'], 'truncated') >= 0, 'truncation notice present')
+    call s:Assert(stridx(l:r['content'], 'start_line=') >= 0, 'truncation notice gives the next start_line')
     call s:ToolTestCleanup('_llm_read_huge.txt')
 endfunction
 
@@ -2194,6 +2195,200 @@ function! s:Test_SlashHelp_lists_backend_and_model() abort
     silent! execute 'bwipe! LLMAgent-Input'
 endfunction
 
+" --- Pending-write composition (sequential edits in one turn) -------------
+
+function! s:Test_ToolPatch_second_patch_composes_on_first() abort
+    " Two patches to one file in the same turn: the second applies on top of
+    " the first (still pending) instead of the stale disk copy, and the
+    " approval writes both changes.
+    let g:llm_agent_tool_confirm = 0
+    let l:f = s:ToolTestWriteFile('_llm_patch_compose.txt', ['alpha', 'beta', 'gamma'])
+    call s:ToolTestMarkRead(l:f)
+    let l:d1 = "--- f\n+++ f\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n"
+    let l:r1 = LLMAgent_ToolPatch({'path': l:f, 'diff': l:d1})
+    call s:AssertEq(l:r1['ok'], 1, 'first patch applies')
+    " The second patch uses the line the first patch added as its context.
+    let l:d2 = "--- f\n+++ f\n@@ -1,3 +1,3 @@\n BETA\n-gamma\n+GAMMA\n"
+    let l:r2 = LLMAgent_ToolPatch({'path': l:f, 'diff': l:d2})
+    call s:AssertEq(l:r2['ok'], 1, 'second patch sees the pending first patch')
+    call s:ApplyAllWritesAndCheck(l:f, ['alpha', 'BETA', 'GAMMA'], 'both patches land in the approved file')
+    call s:ToolTestCleanup('_llm_patch_compose.txt')
+endfunction
+
+function! s:Test_QueueWrite_coalesces_same_path() abort
+    " Two writes to one path in a turn leave ONE pending entry holding the
+    " latest content, and read_file returns the pending content.
+    let g:llm_agent_tool_confirm = 0
+    let l:f = s:ToolTestWriteFile('_llm_queued_view.txt', ['one', 'two'])
+    call s:ToolTestMarkRead(l:f)
+    call s:AssertEq(LLMAgent_ToolWriteFile({'path': l:f, 'content': "one\nTWO\n"})['ok'], 1, 'first write queued')
+    call s:AssertEq(LLMAgent_ToolWriteFile({'path': l:f, 'content': "ONE\nTWO\n"})['ok'], 1, 'second write queued')
+    call s:AssertEq(LLMAgent_PendingContent(l:f), "ONE\nTWO\n", 'pending content is the latest write')
+    let l:r = LLMAgent_ToolReadFile({'path': l:f})
+    call s:Assert(stridx(l:r['content'], '| ONE') >= 0, 'read_file shows pending content')
+    call s:ApplyAllWritesAndCheck(l:f, ['ONE', 'TWO'], 'approved file has the latest write')
+    call s:Assert(LLMAgent_PendingContent(l:f) is v:null, 'pending entry cleared after approval')
+    call s:ToolTestCleanup('_llm_queued_view.txt')
+endfunction
+
+function! s:Test_ApplyWrites_invalidates_read_state() abort
+    " After the user approves a write, the model's earlier read is stale: a
+    " patch without a fresh read_file is refused.
+    let g:llm_agent_tool_confirm = 0
+    let l:f = s:ToolTestWriteFile('_llm_stale_read.txt', ['a', 'b'])
+    call s:ToolTestMarkRead(l:f)
+    let l:r = LLMAgent_ToolPatch({'path': l:f, 'diff': "--- f\n+++ f\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n"})
+    call s:AssertEq(l:r['ok'], 1, 'patch applies')
+    call s:ApplyAllWritesAndCheck(l:f, ['a', 'B'], 'approved')
+    let l:r2 = LLMAgent_ToolPatch({'path': l:f, 'diff': "--- f\n+++ f\n@@ -1,2 +1,2 @@\n a\n-B\n+BB\n"})
+    call s:AssertEq(l:r2['ok'], 0, 'patch refused after approval without a new read')
+    call s:Assert(stridx(l:r2['error'], 'read_file') >= 0, 'error asks for read_file')
+    call s:ToolTestCleanup('_llm_stale_read.txt')
+endfunction
+
+function! s:Test_ResolveToolPath_project_root_relative() abort
+    " The system prompt names the working file relative to the git root.
+    " With the working buffer inside a subdirectory, that path must still
+    " resolve to the existing file at the root.
+    execute 'edit ' . fnameescape(getcwd() . '/scripts/framework/KeyMapFunction.vim')
+    let l:r = LLMAgent_ResolveToolPath('scripts/module/LLMAgent.vim')
+    call s:AssertEq(l:r, getcwd() . '/scripts/module/LLMAgent.vim', 'git-root-relative path resolves to the existing file')
+    bwipe!
+endfunction
+
+function! s:Test_ResolveToolPath_bare_name_prefers_working_dir() abort
+    " A bare filename resolves next to the working buffer, not at the git
+    " root, even when a same-named file exists at the root (README.md).
+    execute 'edit ' . fnameescape(getcwd() . '/scripts/module/LLMAgent.vim')
+    let l:r = LLMAgent_ResolveToolPath('README.md')
+    call s:AssertEq(l:r, getcwd() . '/scripts/module/README.md', 'bare name resolves in the working buffer dir')
+    bwipe!
+endfunction
+
+function! s:Test_ResolveToolPath_new_file_root_relative() abort
+    " A not-yet-existing path with a directory component falls back to the
+    " git root, matching the path form the system prompt shows.
+    execute 'edit ' . fnameescape(getcwd() . '/scripts/module/LLMAgent.vim')
+    let l:r = LLMAgent_ResolveToolPath('scripts/module/_llm_no_such_new.vim')
+    call s:AssertEq(l:r, getcwd() . '/scripts/module/_llm_no_such_new.vim', 'new root-relative path is not double-nested')
+    bwipe!
+endfunction
+
+" --- History compaction ----------------------------------------------------
+
+function! s:Test_CompactHistory_stubs_old_rounds() abort
+    let l:save = g:llm_agent_history_keep_rounds
+    let g:llm_agent_history_keep_rounds = 1
+    let l:long = repeat('x', 500)
+    let l:msgs = [
+                \ {'role': 'system', 'content': 'sys'},
+                \ {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'function': {'name': 'read_file', 'arguments': '{"path":"a.txt"}'}}]},
+                \ {'role': 'tool', 'tool_call_id': 'c1', 'content': l:long},
+                \ {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c2', 'function': {'name': 'grep', 'arguments': '{"pattern":"x"}'}}]},
+                \ {'role': 'tool', 'tool_call_id': 'c2', 'content': l:long},
+                \ {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c3', 'function': {'name': 'grep', 'arguments': '{"pattern":"y"}'}}]},
+                \ {'role': 'tool', 'tool_call_id': 'c3', 'content': l:long},
+                \ ]
+    let l:out = LLMAgent_CompactHistory(l:msgs)
+    call s:AssertEq(len(l:out), len(l:msgs), 'message count unchanged')
+    call s:Assert(stridx(l:out[2]['content'], 'omitted') >= 0, 'round 1 result stubbed')
+    call s:Assert(stridx(l:out[4]['content'], 'omitted') >= 0, 'round 2 result stubbed')
+    call s:AssertEq(l:out[6]['content'], l:long, 'latest round result kept')
+    call s:AssertEq(l:msgs[2]['content'], l:long, 'input list not modified')
+    let g:llm_agent_history_keep_rounds = l:save
+endfunction
+
+function! s:Test_CompactHistory_supersedes_older_reads() abort
+    " Two reads of the same path in the kept window: only the newest stays.
+    let l:save = g:llm_agent_history_keep_rounds
+    let g:llm_agent_history_keep_rounds = 4
+    let l:long = repeat('y', 500)
+    let l:msgs = [
+                \ {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'r1', 'function': {'name': 'read_file', 'arguments': '{"path":"a.txt"}'}}]},
+                \ {'role': 'tool', 'tool_call_id': 'r1', 'content': l:long},
+                \ {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'r2', 'function': {'name': 'read_file', 'arguments': '{"path":"a.txt"}'}}]},
+                \ {'role': 'tool', 'tool_call_id': 'r2', 'content': l:long},
+                \ ]
+    let l:out = LLMAgent_CompactHistory(l:msgs)
+    call s:Assert(stridx(l:out[1]['content'], 'superseded') >= 0, 'older read of the same path stubbed')
+    call s:AssertEq(l:out[3]['content'], l:long, 'newest read kept')
+    let g:llm_agent_history_keep_rounds = l:save
+endfunction
+
+function! s:Test_CompactHistory_range_read_does_not_supersede() abort
+    " A later partial-range read does not carry the earlier full content, so
+    " it must not stub the earlier full-file read.
+    let l:save = g:llm_agent_history_keep_rounds
+    let g:llm_agent_history_keep_rounds = 4
+    let l:long = repeat('z', 500)
+    let l:msgs = [
+                \ {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'r1', 'function': {'name': 'read_file', 'arguments': '{"path":"a.txt"}'}}]},
+                \ {'role': 'tool', 'tool_call_id': 'r1', 'content': l:long},
+                \ {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'r2', 'function': {'name': 'read_file', 'arguments': '{"path":"a.txt","start_line":10,"end_line":12}'}}]},
+                \ {'role': 'tool', 'tool_call_id': 'r2', 'content': l:long},
+                \ ]
+    let l:out = LLMAgent_CompactHistory(l:msgs)
+    call s:AssertEq(l:out[1]['content'], l:long, 'full read kept after a partial-range read')
+    call s:AssertEq(l:out[3]['content'], l:long, 'range read kept')
+    let g:llm_agent_history_keep_rounds = l:save
+endfunction
+
+function! s:Test_CompactHistory_unknown_ids_and_zero_keep() abort
+    " A tool message whose call id is unknown keeps its content, and a keep
+    " count of 0 still keeps the latest round.
+    let l:save = g:llm_agent_history_keep_rounds
+    let l:long = repeat('q', 500)
+    let g:llm_agent_history_keep_rounds = 0
+    let l:msgs = [
+                \ {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'function': {'name': 'grep', 'arguments': '{"pattern":"x"}'}}]},
+                \ {'role': 'tool', 'tool_call_id': 'c1', 'content': l:long},
+                \ {'role': 'tool', 'tool_call_id': 'ghost', 'content': l:long},
+                \ ]
+    let l:out = LLMAgent_CompactHistory(l:msgs)
+    call s:AssertEq(l:out[1]['content'], l:long, 'latest round kept when keep_rounds is 0')
+    call s:AssertEq(l:out[2]['content'], l:long, 'unknown tool_call_id kept')
+    let g:llm_agent_history_keep_rounds = l:save
+endfunction
+
+function! s:Test_CompactHistory_revokes_read_allowance_when_stubbed() abort
+    " When the only read of a path is stubbed out of the history, the model
+    " no longer knows the content: a patch without a fresh read is refused.
+    let l:save = g:llm_agent_history_keep_rounds
+    let g:llm_agent_history_keep_rounds = 1
+    let g:llm_agent_tool_confirm = 0
+    let l:f = s:ToolTestWriteFile('_llm_compact_allow.txt', ['a', 'b'])
+    call s:ToolTestMarkRead(l:f)
+    let l:long = repeat('w', 500)
+    let l:read_args = json_encode({'path': l:f})
+    let l:msgs = [
+                \ {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'r1', 'function': {'name': 'read_file', 'arguments': l:read_args}}]},
+                \ {'role': 'tool', 'tool_call_id': 'r1', 'content': l:long},
+                \ {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c2', 'function': {'name': 'grep', 'arguments': '{"pattern":"x"}'}}]},
+                \ {'role': 'tool', 'tool_call_id': 'c2', 'content': 'short'},
+                \ ]
+    let l:out = LLMAgent_CompactHistory(l:msgs)
+    call s:Assert(stridx(l:out[1]['content'], 'omitted') >= 0, 'old read stubbed')
+    let l:r = LLMAgent_ToolPatch({'path': l:f, 'diff': "--- f\n+++ f\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n"})
+    call s:AssertEq(l:r['ok'], 0, 'patch refused after its only read was stubbed')
+    call s:Assert(stridx(l:r['error'], 'read_file') >= 0, 'error asks for read_file')
+    let g:llm_agent_history_keep_rounds = l:save
+    call s:ToolTestCleanup('_llm_compact_allow.txt')
+endfunction
+
+function! s:Test_ToolReadFile_pending_new_file() abort
+    " read_file can see a new file that was queued by write_file but is not
+    " on disk yet.
+    let l:f = s:ToolTestDir() . '/_llm_new_pending.txt'
+    if filereadable(l:f)
+        call delete(l:f)
+    endif
+    call s:AssertEq(LLMAgent_ToolWriteFile({'path': l:f, 'content': "fresh\n"})['ok'], 1, 'new file queued')
+    let l:r = LLMAgent_ToolReadFile({'path': l:f})
+    call s:AssertEq(l:r['ok'], 1, 'read_file reads the pending new file')
+    call s:Assert(stridx(l:r['content'], 'fresh') >= 0, 'shows pending content')
+    call s:ToolTestCleanup('_llm_new_pending.txt')
+endfunction
+
 " Resolve the path to the module under test. The test is run from the
 " project root as: `vim -e -s -u NONE -S scripts/module/test/LLMAgent_test.vim`
 " so the module is at <cwd>/scripts/module/LLMAgent.vim. If you run it
@@ -2228,7 +2423,11 @@ let s:all_tests = ['GetSidebarWidth_floor', 'GetInputHeight_floor', 'SetWindowTi
     \ 'JobStart_on_stdout_callback', 'JobWaitJob_signature',
     \ 'StripDiffProse_strips_leading_prose',
     \ 'Commands_new_defined_old_removed',
-    \ 'SetBackend_switches_and_rejects', 'SetModel_switches', 'SlashCommand_backend_switches', 'SlashCommand_model_switches', 'SlashHelp_lists_backend_and_model']
+    \ 'SetBackend_switches_and_rejects', 'SetModel_switches', 'SlashCommand_backend_switches', 'SlashCommand_model_switches', 'SlashHelp_lists_backend_and_model',
+    \ 'ToolPatch_second_patch_composes_on_first', 'QueueWrite_coalesces_same_path', 'ApplyWrites_invalidates_read_state', 'ResolveToolPath_project_root_relative',
+    \ 'ResolveToolPath_bare_name_prefers_working_dir', 'ResolveToolPath_new_file_root_relative',
+    \ 'CompactHistory_stubs_old_rounds', 'CompactHistory_supersedes_older_reads', 'CompactHistory_range_read_does_not_supersede',
+    \ 'CompactHistory_unknown_ids_and_zero_keep', 'CompactHistory_revokes_read_allowance_when_stubbed', 'ToolReadFile_pending_new_file']
 
 for s:t in s:all_tests
     let s:fn = function('<SNR>1_Test_' . s:t)
