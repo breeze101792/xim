@@ -2195,6 +2195,18 @@ function! s:Test_SlashHelp_lists_backend_and_model() abort
     silent! execute 'bwipe! LLMAgent-Input'
 endfunction
 
+function! s:Test_SlashCommand_close_closes_sidebar() abort
+    silent! execute 'bwipe! LLMAgent-Chat'
+    silent! execute 'bwipe! LLMAgent-Input'
+    call LLMAgent_SidebarOpen()
+    call s:Assert(bufwinnr(bufnr('LLMAgent-Chat')) > 0, 'chat sidebar is open before /close')
+    call LLMAgent_HandleSlashCommand('/close')
+    call s:Assert(bufwinnr(bufnr('LLMAgent-Chat')) <= 0, 'chat sidebar closed by /close')
+    call s:Assert(bufwinnr(bufnr('LLMAgent-Input')) <= 0, 'input window closed by /close')
+    silent! execute 'bwipe! LLMAgent-Chat'
+    silent! execute 'bwipe! LLMAgent-Input'
+endfunction
+
 " --- Pending-write composition (sequential edits in one turn) -------------
 
 function! s:Test_ToolPatch_second_patch_composes_on_first() abort
@@ -2427,7 +2439,8 @@ let s:all_tests = ['GetSidebarWidth_floor', 'GetInputHeight_floor', 'SetWindowTi
     \ 'ToolPatch_second_patch_composes_on_first', 'QueueWrite_coalesces_same_path', 'ApplyWrites_invalidates_read_state', 'ResolveToolPath_project_root_relative',
     \ 'ResolveToolPath_bare_name_prefers_working_dir', 'ResolveToolPath_new_file_root_relative',
     \ 'CompactHistory_stubs_old_rounds', 'CompactHistory_supersedes_older_reads', 'CompactHistory_range_read_does_not_supersede',
-    \ 'CompactHistory_unknown_ids_and_zero_keep', 'CompactHistory_revokes_read_allowance_when_stubbed', 'ToolReadFile_pending_new_file']
+    \ 'CompactHistory_unknown_ids_and_zero_keep', 'CompactHistory_revokes_read_allowance_when_stubbed', 'ToolReadFile_pending_new_file',
+    \ 'SlashCommand_close_closes_sidebar']
 
 for s:t in s:all_tests
     let s:fn = function('<SNR>1_Test_' . s:t)

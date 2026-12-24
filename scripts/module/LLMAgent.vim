@@ -990,6 +990,9 @@ function! LLMAgent_GetAgentSystemPrompt()
     let l:rules .= "\n7. To find files, use find with a glob (e.g. '**/*.py'). To search, use grep with a regex. To list a directory, use ls."
     let l:rules .= "\n8. Never put code in your text response — always modify files via tools."
     let l:rules .= "\n9. Stop calling tools as soon as the task is done. Do not call tools just to confirm what you already know."
+    let l:rules .= "\n\nCODING CONVENTIONS:"
+    let l:rules .= "\n- Match the file's existing style: indentation, quotes, naming, brace placement, comment density. Mirror nearby lines; do not restyle untouched code."
+    let l:rules .= "\n- Follow the language and framework conventions the file already uses, so the change reads like the surrounding code wrote it."
     let l:rules .= "\n\nRESPONSE FORMATTING RULES:"
     let l:rules .= "\n- Sidebar is narrow. Use short sentences, blank lines between them, and simple ## or - markdown only."
     let l:rules .= "\n- Do NOT use markdown tables (the sidebar renders them poorly). Use bullet lists instead."
@@ -3242,6 +3245,8 @@ function! LLMAgent_HandleSlashCommand(cmd)
         call LLMAgent_SetModel(l:arg)
     elseif l:name ==# 'clear'
         call LLMAgent_ClearChat()
+    elseif l:name ==# 'close'
+        call LLMAgent_CloseSidebar()
     elseif l:name ==# 'reset'
         call LLMAgent_Reset()
         call LLMAgent_SidebarLog('Session reset (history cleared)', 'System')
@@ -3264,6 +3269,7 @@ function! LLMAgent_SlashHelp()
         \ . "  /backend [api|acp] switch backend\n"
         \ . "  /model [name]  switch model\n"
         \ . "  /clear         clear the chat display\n"
+        \ . "  /close         close the sidebar\n"
         \ . "  /reset         reset conversation history\n"
         \ . "  /stop          cancel the in-flight turn\n"
         \ . "  /debug [on|off] toggle debug logging\n"
@@ -3348,36 +3354,18 @@ function! LLMAgent_SidebarShowApproval(write_list)
     " Save the normal input state
     let s:llm_agent_saved_input = getbufline(l:input_buf, 1, '$')
 
-    " Write approval prompt to input buffer. The frame width adapts to the
-    " longest content line so long paths don't get clipped. Content is ASCII
-    " (1 cell/byte); box-drawing chars are 1 cell each.
+    " Write the approval prompt as plain rows. No box-drawing frame: a frame
+    " wider than the window wraps and breaks the sidebar layout on a small
+    " monitor.
     let l:rows = ['APPROVE ' . len(a:write_list) . ' write(s):']
     for l:entry in a:write_list
         call add(l:rows, '  ' . l:entry['path'] . ' (' . len(l:entry['content']) . ' bytes)')
     endfor
     call add(l:rows, '')
     call add(l:rows, 'Enter=apply  q=reject')
-    " inner = number of '─' per border edge. Border total = inner + 2 cells
-    " (two corners). Content total = len + 4 cells (two '│' plus two spaces).
-    " Match them: inner = max(len + 2). Also fill the whole input window so
-    " the box hugs the sidebar edge instead of a narrow content-sized box.
-    let l:inner = 0
-    for l:r in l:rows
-        let l:inner = max([l:inner, len(l:r) + 2])
-    endfor
-    let l:inner = max([l:inner, winwidth(l:input_win) - 2])
-    let l:top = '┌' . repeat('─', l:inner) . '┐'
-    let l:bot = '└' . repeat('─', l:inner) . '┘'
     setlocal modifiable
     %delete _
-    call setline(1, l:top)
-    let l:row = 2
-    for l:r in l:rows
-        let l:pad = l:inner - len(l:r) - 2
-        call setline(l:row, '│ ' . l:r . repeat(' ', l:pad) . ' │')
-        let l:row += 1
-    endfor
-    call setline(l:row, l:bot)
+    call setline(1, l:rows)
     setlocal nomodifiable
 
     " Override input keymaps for approval
@@ -4040,24 +4028,27 @@ function! LLMAgent_SetModel(name)
     echo 'Model switched to: ' . a:name
 endfunction
 
+" Close the chat and input sidebar windows if they are open.
+function! LLMAgent_CloseSidebar()
+    for l:bufname in ['LLMAgent-Chat', 'LLMAgent-Input']
+        let l:buf = bufnr(l:bufname)
+        if l:buf > 0
+            let l:win = bufwinnr(l:buf)
+            if l:win > 0
+                execute l:win . 'wincmd c'
+            endif
+        endif
+    endfor
+endfunction
+
 " LLMChatToggle - Toggle sidebar open/close.
 command! LLMChatToggle call LLMAgent_ToggleSidebar()
 function! LLMAgent_ToggleSidebar()
     let l:chat_buf = bufnr('LLMAgent-Chat')
-    if l:chat_buf > 0
-        let l:chat_win = bufwinnr(l:chat_buf)
-        if l:chat_win > 0
-            " Sidebar is visible, close it
-            execute l:chat_win . 'wincmd c'
-            let l:input_buf = bufnr('LLMAgent-Input')
-            if l:input_buf > 0
-                let l:input_win = bufwinnr(l:input_buf)
-                if l:input_win > 0
-                    execute l:input_win . 'wincmd c'
-                endif
-            endif
-            return
-        endif
+    if l:chat_buf > 0 && bufwinnr(l:chat_buf) > 0
+        " Sidebar is visible, close it
+        call LLMAgent_CloseSidebar()
+        return
     endif
     " Sidebar not visible, open it
     call LLMAgent_SidebarOpen()
