@@ -169,6 +169,8 @@ function M.init()
         },
         {
             'MeanderingProgrammer/render-markdown.nvim',
+            lazy = true,
+            event = "VeryLazy",
             dependencies = {
                 'nvim-tree/nvim-web-devicons',
             },
