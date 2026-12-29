@@ -40,6 +40,54 @@ function! SessionFile(...)
     exec "tabnew ". session_file
 endfunction
 
+function! s:SessionRoot(session_path)
+    let l:path = substitute(fnamemodify(a:session_path, ':p'), '/\+$', '', '')
+    let l:proj_dir = fnamemodify(l:path, ':h')
+    if fnamemodify(l:proj_dir, ':t') ==# '.vimproject'
+        return fnamemodify(l:proj_dir, ':h')
+    endif
+    return ''
+endfunction
+
+function! s:SessionRelPath(root, path)
+    if empty(a:root)
+        return a:path
+    endif
+    let l:prefix = substitute(a:root, '/\+$', '', '') . '/'
+    if stridx(a:path, l:prefix) == 0
+        return a:path[len(l:prefix):]
+    endif
+    return a:path
+endfunction
+
+function! SessionResolvePath(path)
+    let l:root = get(g:, 'IDE_ENV_SESSION_LOAD_ROOT', '')
+    if empty(l:root) || a:path[0] ==# '/'
+        return a:path
+    endif
+    return l:root . '/' . a:path
+endfunction
+
+function! s:SessionBookmarkToRel(file, root)
+    if empty(a:root) || !filereadable(a:file)
+        return
+    endif
+    let l:prefix = substitute(a:root, '/\+$', '', '') . '/'
+    let l:pattern = "\\V'" . escape(l:prefix, '\') . "\\m\\ze[^']*': \\["
+    call writefile(map(readfile(a:file), {_, line -> substitute(line, l:pattern, "'", 'g')}), a:file)
+endfunction
+
+function! s:SessionBookmarkToAbs(file, root)
+    if empty(a:root) || !filereadable(a:file)
+        return a:file
+    endif
+    let l:tmp = tempname()
+    let l:expr = '\=submatch(1)[0] ==# "/" ? submatch(1) : ' . string(a:root) . ' . "/" . submatch(1)'
+    let l:lines = map(readfile(a:file), {_, line -> substitute(line, "'\\zs\\([^']*\\)\\ze': \\[", l:expr, 'g')})
+    call writefile(l:lines, l:tmp)
+    return l:tmp
+endfunction
+
 command! -nargs=*  SessionStore call SessionStore(<f-args>)
 function! SessionStore(...)
     if a:0 == 1
@@ -53,6 +101,8 @@ function! SessionStore(...)
     if empty(glob(session_path))
         call system('mkdir ' . session_path)
     endif
+
+    let session_root = s:SessionRoot(session_path)
 
     " Session path
     let session_file=session_path."/session.vim"
@@ -78,7 +128,9 @@ function! SessionStore(...)
     for each_buf in getbufinfo()
         " echom each_buf.name . '-' . each_buf.lnum
         if !empty(glob(each_buf.name)) && buflisted(each_buf.name) == 1
-            call writefile(['badd +'. each_buf.lnum . " " . each_buf.name], session_file, "a")
+            let buf_rel = s:SessionRelPath(session_root, each_buf.name)
+            let buf_cmd = "execute 'badd +". each_buf.lnum . " ' . fnameescape(SessionResolvePath(" . string(buf_rel) . "))"
+            call writefile([buf_cmd], session_file, "a")
             let buf_cnt = buf_cnt + 1
         endif
     endfor
@@ -100,7 +152,9 @@ function! SessionStore(...)
             " FIXME, do it on acturally tab.
             exec 'tabn '.tabidx
             " echo 'tabn '.tabidx
-            call writefile(['tabnew +'. line('.') . ' ' . currtabname], session_file, "a")
+            let tab_rel = s:SessionRelPath(session_root, currtabname)
+            let tab_cmd = "execute 'tabnew +". line('.') . " ' . fnameescape(SessionResolvePath(" . string(tab_rel) . "))"
+            call writefile([tab_cmd], session_file, "a")
             if current_tab_idx == tabidx
                 call writefile(["let session_previous_tabnr=tabpagenr('$')"], session_file, "a")
             endif
@@ -118,6 +172,7 @@ function! SessionStore(...)
 
     " Save bookmark
     silent! exe "BookmarkSave " . session_bookmark_file
+    call s:SessionBookmarkToRel(session_bookmark_file, session_root)
     silent! exe "HI save " . session_highlight
     echo 'Session Stored finished., Tab:' . tab_cnt . ', Buf:' . buf_cnt. ", File: ". session_path
 endfunction
@@ -145,16 +200,23 @@ function! SessionLoad(...)
     let current_buffer_name=expand('%:p')
     let bufcount = bufnr("$")
 
+    let session_root = s:SessionRoot(session_path)
+    let g:IDE_ENV_SESSION_LOAD_ROOT = session_root
     if !empty(glob(session_file))
         silent! exec 'source ' . session_file
         " exec 'source ' . session_file
     endif
+    unlet! g:IDE_ENV_SESSION_LOAD_ROOT
     if current_buffer_name == "" &&  bufcount == 1
         tabc 1
     endif
 
     if !empty(glob(session_bookmark_file))
-        silent! exec 'BookmarkLoad ' . session_bookmark_file
+        let bookmark_tmp = s:SessionBookmarkToAbs(session_bookmark_file, session_root)
+        silent! exec 'BookmarkLoad ' . bookmark_tmp
+        if bookmark_tmp !=# session_bookmark_file
+            call delete(bookmark_tmp)
+        endif
     endif
     if !empty(glob(session_highlight))
         silent! exec 'HI load ' . session_highlight
@@ -181,6 +243,7 @@ function! SessionStoreBookmark(...)
     endif
 
     silent! exe "BookmarkSave " . session_bookmark_file
+    call s:SessionBookmarkToRel(session_bookmark_file, s:SessionRoot(session_path))
     echo "Session bookmark stored. Session Bookmark:" . session_bookmark_file
 endfunction
 
@@ -197,7 +260,11 @@ function! SessionLoadBookmark(...)
     let session_bookmark_file=session_path."/bookmark.vim"
 
     if !empty(glob(session_bookmark_file))
-        silent! exec 'BookmarkLoad ' . session_bookmark_file
+        let bookmark_tmp = s:SessionBookmarkToAbs(session_bookmark_file, s:SessionRoot(session_path))
+        silent! exec 'BookmarkLoad ' . bookmark_tmp
+        if bookmark_tmp !=# session_bookmark_file
+            call delete(bookmark_tmp)
+        endif
     endif
     echo "Session bookmark loaded. Session Bookmark:" . session_bookmark_file
 endfunction
