@@ -167,6 +167,20 @@ function M.init()
                 },
             },
         },
+        {
+            'MeanderingProgrammer/render-markdown.nvim',
+            dependencies = {
+                'nvim-tree/nvim-web-devicons',
+            },
+            ft = { "markdown", "Avante" },
+            opts = {
+                file_types = { "markdown", "Avante" },
+                code = {
+                    -- don't hide ``` for code block.
+                    border = 'thick',
+                },
+            },
+        },
     }
 
     ----    Plugins Impls

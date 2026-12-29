@@ -274,18 +274,6 @@ function get_avante()
                     },
                 },
             },
-            {
-                -- Make sure to set this up properly if you have lazy=true
-                'MeanderingProgrammer/render-markdown.nvim',
-                opts = {
-                    file_types = { "markdown", "Avante" },
-                    code = {
-                        -- don't hide ``` for code block.
-                        border = 'thick',
-                    },
-                },
-                ft = { "markdown", "Avante" },
-            },
         },
     }
 end
